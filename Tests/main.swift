@@ -595,7 +595,7 @@ func interfaceTests() {
                     expect(zip(layout.columns, layout.columns.dropFirst()).allSatisfy { $0.x + $0.width + StatusContentView.columnGap <= $1.x + 0.01 }
                            && layout.columns.allSatisfy { $0.valueX >= $0.x && $0.valueX <= $0.x + $0.width },
                            "Columns are separated by spacing and keep their values inside them")
-                    expect(item.length == ceil(layout.width) + 12 && !content.hasWarning && content.graph?.warning == false,
+                    expect(item.length == ceil(layout.width) + StatusContentView.horizontalPadding && !content.hasWarning && content.graph?.warning == false,
                            "Width comes from the layout; normal readings show no warning")
                     expect(content.columns[0].top.emphasis == .primary && content.columns[0].bottom?.emphasis == .primary
                            && content.columns.dropFirst().allSatisfy { $0.top.emphasis == .secondary }, "SYS and CPU are the primary column")
@@ -776,6 +776,10 @@ func interfaceTests() {
            && menu.items.contains { $0.title.hasPrefix("Live App,") }
            && menu.items.first { $0.title == "Energy & Cost" }!.view!.accessibilityLabel()!.contains(formatShortEnergy(90)),
            "Live samples update power, sensors, chart, network, energy and apps")
+    let liveDetails = menu.items.first { $0.title == "Reading Details" }!.submenu!
+    expect(liveDetails.items.contains { $0.attributedTitle?.string == "Details\tLive" }
+           && liveDetails.items.contains { $0.attributedTitle?.string == "CPU usage\t79 %" },
+           "Live samples also keep Reading Details submenu current")
     let targets: [(GraphActionView, GraphMetric)] = [(live.dashboard.cpu, .cpuUsage), (live.dashboard.cpu, .cpuTemperature),
         (live.dashboard.memory, .memoryPressure), (live.dashboard.gpu, .gpuDraw), (live.network, .networkDownload),
         (live.dashboard.heroBlock, .systemDraw), (live.dashboard.flowBlock, .batteryFlow)]

@@ -50,6 +50,7 @@ final class StatusDisplayController {
         let appearance: NSAppearance.Name
         let scale: CGFloat
         let length: CGFloat
+        let height: CGFloat
         let highlighted: Bool
     }
 
@@ -262,7 +263,7 @@ final class StatusDisplayController {
             layout = nil
         }
 
-        let length = explicitLength ?? max(40, ceil(layout?.width ?? 0) + 12)
+        let length = explicitLength ?? max(36, ceil(layout?.width ?? 0) + StatusContentView.horizontalPadding)
         if lastAccessibilityLabel != accessibilityLabel {
             lastAccessibilityLabel = accessibilityLabel
             button.setAccessibilityLabel(accessibilityLabel)
@@ -329,7 +330,7 @@ final class StatusDisplayController {
         let appearanceName = appearance.bestMatch(from: [.darkAqua, .aqua]) ?? .aqua
         let scale = max(1, button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
         let signature = RenderSignature(
-            appearance: appearanceName, scale: scale, length: width, highlighted: isMenuTracking
+            appearance: appearanceName, scale: scale, length: width, height: height, highlighted: isMenuTracking
         )
         if !force && lastRenderedSignature == signature { return }
         lastRenderedSignature = signature
@@ -416,7 +417,7 @@ struct StatusContent: Equatable {
         }
 
         var cpuTemperature: String {
-            cpuTemperatureInt.map { "\($0)°C" } ?? "--°C"
+            cpuTemperatureInt.map { "\($0)°" } ?? "--°"
         }
     }
 
@@ -448,22 +449,24 @@ struct StatusContent: Equatable {
 /// the menu bar's current appearance at every render, keeping Retina sharpness
 /// and warning tints without a template image flattening colours.
 final class StatusContentView: NSView {
-    static let compactLength: CGFloat = 62
-    static let graphWidth: CGFloat = 32
-    static let glyphWidth: CGFloat = 11
-    static let glyphGap: CGFloat = 3
-    static let graphGap: CGFloat = 8
-    static let columnGap: CGFloat = 10
-    static let labelGap: CGFloat = 3
+    static let compactLength: CGFloat = 52
+    static let horizontalPadding: CGFloat = 6
+    static let graphWidth: CGFloat = 26
+    static let glyphWidth: CGFloat = 10
+    static let glyphGap: CGFloat = 2
+    static let graphGap: CGFloat = 5
+    static let columnGap: CGFloat = 6
+    static let labelGap: CGFloat = 2
     /// Baseline-to-baseline distance of the two rows.
     static let lineSpacing: CGFloat = 10.5
 
     static let labelFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
     static let primaryFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
     static let secondaryFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+    static let compactWattsFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
     static let compactTempFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
-    static let compactTileFont7 = NSFont.monospacedDigitSystemFont(ofSize: 7, weight: .bold)
-    static let compactTileFont8 = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .bold)
+    static let compactTileFont7 = NSFont.monospacedDigitSystemFont(ofSize: 6.5, weight: .bold)
+    static let compactTileFont8 = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .bold)
 
     var isHighlighted = false { didSet { needsDisplay = true } }
 
@@ -648,10 +651,21 @@ final class StatusContentView: NSView {
         if let cached = tintedGlyphs[key] { return cached }
         guard let glyph = Self.glyph(for: graph.metric) else { return nil }
         let color = MenuBarGraphDrawing.color(for: graph, highlighted: isHighlighted)
-        let tinted = NSImage(size: NSSize(width: Self.glyphWidth, height: 11), flipped: false) { bounds in
+        let box = NSSize(width: Self.glyphWidth, height: 11)
+        let sourceSize = glyph.size
+        let aspectRect: NSRect
+        if sourceSize.width > 0 && sourceSize.height > 0 {
+            let scale = min(box.width / sourceSize.width, box.height / sourceSize.height)
+            let drawW = sourceSize.width * scale
+            let drawH = sourceSize.height * scale
+            aspectRect = NSRect(x: (box.width - drawW) / 2, y: (box.height - drawH) / 2, width: drawW, height: drawH)
+        } else {
+            aspectRect = NSRect(origin: .zero, size: box)
+        }
+        let tinted = NSImage(size: box, flipped: false) { _ in
+            glyph.draw(in: aspectRect, from: .zero, operation: .sourceOver, fraction: 1)
             color.setFill()
-            bounds.fill()
-            glyph.draw(in: bounds, from: .zero, operation: .destinationIn, fraction: 1)
+            aspectRect.fill(using: .sourceAtop)
             return true
         }
         if tintedGlyphs.count > 64 { tintedGlyphs.removeAll(keepingCapacity: true) }
@@ -660,15 +674,15 @@ final class StatusContentView: NSView {
     }
 
     private func drawCompactTile(_ tile: StatusContent.CompactTile, in bounds: NSRect, cgContext: CGContext) {
-        let tileSize: CGFloat = 18
-        let gap: CGFloat = 4
-        let stackWidth: CGFloat = 30
+        let tileSize: CGFloat = 17
+        let gap: CGFloat = 3
+        let stackWidth: CGFloat = 27
         let totalWidth = tileSize + gap + stackWidth
         let originX = ((bounds.width - totalWidth) / 2).rounded()
         let tileRect = NSRect(x: originX, y: ((bounds.height - tileSize) / 2).rounded(),
                               width: tileSize, height: tileSize)
 
-        let tilePath = NSBezierPath(roundedRect: tileRect, xRadius: 5, yRadius: 5)
+        let tilePath = NSBezierPath(roundedRect: tileRect, xRadius: 4.5, yRadius: 4.5)
         switch tile.flow {
         case .charging(let watts):
             (isHighlighted ? NSColor.selectedMenuItemTextColor.withAlphaComponent(0.25) : NSColor.systemGreen).setFill()
@@ -685,32 +699,39 @@ final class StatusContentView: NSView {
             drawTileBolt(in: tileRect, color: isHighlighted ? .selectedMenuItemTextColor : .labelColor)
         }
 
+        if tile.alert != .none {
+            // Badge dot anchored to the tile's top-right corner with a crisp cutout
+            // ring so it never collides with 3-digit wattages like "112W".
+            let dotSize: CGFloat = 4.5
+            let dotRect = NSRect(x: tileRect.maxX - dotSize + 1.5, y: tileRect.maxY - dotSize + 1.5,
+                                 width: dotSize, height: dotSize)
+            cgContext.saveGState()
+            cgContext.setBlendMode(.clear)
+            cgContext.fillEllipse(in: dotRect.insetBy(dx: -1, dy: -1))
+            cgContext.restoreGState()
+
+            let dotColor: NSColor = tile.alert == .critical ? .systemRed : .systemOrange
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+        }
+
         let textX = originX + tileSize + gap
-        let topBaseline = bounds.midY + 1.75
-        let bottomBaseline = topBaseline - Self.lineSpacing
+        let topBaseline = bounds.midY + 1.5
+        let bottomBaseline = topBaseline - 10.0
         let wattsColor: NSColor = isHighlighted ? .selectedMenuItemTextColor : .labelColor
         let tempColor: NSColor = tile.tempHot ? .systemOrange
             : (isHighlighted ? .selectedMenuItemTextColor : NSColor.labelColor.withAlphaComponent(0.85))
 
-        drawText(tile.systemWatts, font: Self.primaryFont, color: wattsColor, x: textX, baseline: topBaseline, in: cgContext)
+        drawText(tile.systemWatts, font: Self.compactWattsFont, color: wattsColor, x: textX, baseline: topBaseline, in: cgContext)
         drawText(tile.cpuTemperature, font: Self.compactTempFont, color: tempColor, x: textX, baseline: bottomBaseline, in: cgContext)
-
-        if tile.alert != .none {
-            let dotSize: CGFloat = 4.5
-            let dotColor: NSColor = tile.alert == .critical ? .systemRed : .systemOrange
-            dotColor.setFill()
-            let dotRect = NSRect(x: originX + totalWidth - 1.5, y: tileRect.maxY - 2.5,
-                                 width: dotSize, height: dotSize)
-            NSBezierPath(ovalIn: dotRect).fill()
-        }
     }
 
     private func drawFlowTileContent(arrowUp: Bool, value: String, in rect: NSRect, color: NSColor, cgContext: CGContext) {
         // Tiny centered triangle above the wattage integer.
-        let triWidth: CGFloat = 5.5
-        let triHeight: CGFloat = 3.5
+        let triWidth: CGFloat = 5.0
+        let triHeight: CGFloat = 3.2
         let triX = rect.midX
-        let triBottom = rect.maxY - 6.2
+        let triBottom = rect.maxY - 5.6
         let triangle = NSBezierPath()
         if arrowUp {
             triangle.move(to: NSPoint(x: triX, y: triBottom + triHeight))
@@ -725,21 +746,20 @@ final class StatusContentView: NSView {
         color.setFill()
         triangle.fill()
 
-        let font = value.count >= 3 ? Self.compactTileFont7 : Self.compactTileFont8
+        let isThreeDigits = value.count >= 3
+        let font = isThreeDigits ? Self.compactTileFont7 : Self.compactTileFont8
         let attrs = [kCTFontAttributeName: font, kCTForegroundColorAttributeName: color.cgColor] as CFDictionary
         let attrString = CFAttributedStringCreate(kCFAllocatorDefault, value as CFString, attrs)!
         let line = CTLineCreateWithAttributedString(attrString)
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         cgContext.textMatrix = .identity
-        cgContext.textPosition = CGPoint(x: (rect.midX - width / 2).rounded(), y: rect.minY + 0.5 + descent)
+        cgContext.textPosition = CGPoint(x: (rect.midX - width / 2).rounded(), y: rect.minY + (isThreeDigits ? 3.2 : 2.8))
         CTLineDraw(line, cgContext)
     }
 
     private func drawTileBolt(in rect: NSRect, color: NSColor) {
-        let w: CGFloat = 6.5
-        let h: CGFloat = 10.5
+        let w: CGFloat = 6.0
+        let h: CGFloat = 9.8
         let ox = rect.midX - w / 2
         let oy = rect.midY - h / 2
         let bolt = NSBezierPath()

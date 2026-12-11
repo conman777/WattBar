@@ -91,6 +91,22 @@ final class StatusMenuBuilder {
         menu.addItem(.separator())
 
         let detailsMenu = NSMenu(title: "Reading Details")
+        Self.populateDetailsMenu(detailsMenu, snapshot: snapshot, updated: updated)
+        addSubmenu("Reading Details", detailsMenu, to: menu)
+        addSubmenu("Menu Bar Display", menuBarDisplayMenu(), to: menu)
+        addSubmenu("Settings", settingsMenu(), to: menu)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Quit WattBar", action: #selector(WattBarActions.quit), keyEquivalent: "q")
+        quitItem.target = actions
+        menu.addItem(quitItem)
+        return LiveMenuPanel(menu: menu, detailsMenu: detailsMenu, dashboard: dashboard, network: network,
+                             energy: energy, settings: settings, actions: actions, snapshot: snapshot)
+    }
+
+    static func populateDetailsMenu(_ detailsMenu: NSMenu, snapshot: MenuSnapshot, updated: String?) {
+        detailsMenu.removeAllItems()
         var details: [(String, String)] = []
         if let reading = snapshot.reading {
             details += [("Whole-device source", reading.source), ("Details", reading.details),
@@ -106,18 +122,7 @@ final class StatusMenuBuilder {
         details.append(("Memory pressure", formatMemoryPressure(snapshot.memoryPressure)))
         details.append(("Computer uptime", formatSystemUptime(snapshot.uptime)))
         if let updated { details.append(("Updated", updated)) }
-        Self.addRows(details, to: detailsMenu)
-        addSubmenu("Reading Details", detailsMenu, to: menu)
-        addSubmenu("Menu Bar Display", menuBarDisplayMenu(), to: menu)
-        addSubmenu("Settings", settingsMenu(), to: menu)
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(title: "Quit WattBar", action: #selector(WattBarActions.quit), keyEquivalent: "q")
-        quitItem.target = actions
-        menu.addItem(quitItem)
-        return LiveMenuPanel(menu: menu, dashboard: dashboard, network: network, energy: energy,
-                             settings: settings, actions: actions, snapshot: snapshot)
+        addRows(details, to: detailsMenu)
     }
 
     private func addPanel(_ view: NSView, title: String, to menu: NSMenu) {
@@ -325,6 +330,7 @@ final class StatusMenuBuilder {
 /// Owns only the views created on open; refreshes never mutate menu structure.
 final class LiveMenuPanel {
     private weak var menu: NSMenu?
+    private weak var detailsMenu: NSMenu?
     let dashboard: DashboardView
     let network: SummaryRowView
     private let energy: SummaryRowView?
@@ -336,10 +342,11 @@ final class LiveMenuPanel {
     private var lastMouseLocation: NSPoint?
 
     init(
-        menu: NSMenu, dashboard: DashboardView, network: SummaryRowView, energy: SummaryRowView?,
-        settings: AppSettings, actions: (any WattBarActions)?, snapshot: MenuSnapshot
+        menu: NSMenu, detailsMenu: NSMenu? = nil, dashboard: DashboardView, network: SummaryRowView,
+        energy: SummaryRowView?, settings: AppSettings, actions: (any WattBarActions)?, snapshot: MenuSnapshot
     ) {
-        self.menu = menu; self.dashboard = dashboard; self.network = network; self.energy = energy
+        self.menu = menu; self.detailsMenu = detailsMenu; self.dashboard = dashboard
+        self.network = network; self.energy = energy
         self.settings = settings; self.actions = actions; hasBattery = hasSystemBattery(snapshot.reading)
         dashboard.onSelectMetric = { [weak self] in self?.choose($0) }
         network.onPress = { [weak self] in self?.choose(.networkDownload) }
@@ -440,6 +447,9 @@ final class LiveMenuPanel {
         if let menu {
             StatusMenuBuilder.updateActiveApps(in: menu, apps: snapshot.activeApps)
             menu.items.first?.title = updated.map { "Readings · \($0)" } ?? "Readings"
+        }
+        if let detailsMenu {
+            StatusMenuBuilder.populateDetailsMenu(detailsMenu, snapshot: snapshot, updated: updated)
         }
         syncSelection()
     }

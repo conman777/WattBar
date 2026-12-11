@@ -122,7 +122,8 @@ final class TemperatureChartView: NSView {
         let axisAttributes: [NSAttributedString.Key: Any] = [
             .font: Self.axisFont, .foregroundColor: NSColor.secondaryLabelColor
         ]
-        let labelGutter: CGFloat = 28
+        let hasData = history.samples.count >= 2 && history.stats != nil
+        let labelGutter: CGFloat = hasData ? 28 : 0
         let timeRow: CGFloat = 14
         let plot = NSRect(x: labelGutter, y: timeRow,
                           width: bounds.width - labelGutter, height: bounds.height - timeRow - 4)
@@ -137,7 +138,7 @@ final class TemperatureChartView: NSView {
         nowLabel.draw(at: NSPoint(x: plot.maxX - nowLabel.size(withAttributes: axisAttributes).width, y: 0),
                       withAttributes: axisAttributes)
 
-        guard history.samples.count >= 2, let stats = history.stats else {
+        guard hasData, let stats = history.stats else {
             let message = "Collecting readings…" as NSString
             let size = message.size(withAttributes: axisAttributes)
             message.draw(at: NSPoint(x: plot.midX - size.width / 2, y: plot.midY - size.height / 2),
