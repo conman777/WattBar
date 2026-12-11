@@ -9,8 +9,18 @@ struct TemperatureHistory {
         let celsius: Double
     }
 
+    struct Stats {
+        let latest: Double
+        let minimum: Double
+        let average: Double
+        let maximum: Double
+    }
+
     let window: TimeInterval
-    private(set) var samples: [Sample] = []
+    private var storage: [Sample] = []
+    private var head = 0
+
+    var samples: ArraySlice<Sample> { storage[head...] }
 
     init(window: TimeInterval = 3_600) {
         self.window = window
@@ -18,19 +28,42 @@ struct TemperatureHistory {
 
     mutating func add(_ celsius: Double?, at date: Date) {
         // A clock set backwards would leave samples "in the future"; start over.
-        if let last = samples.last, date < last.date { samples.removeAll() }
+        if let last = samples.last, date < last.date {
+            storage.removeAll(keepingCapacity: true)
+            head = 0
+        }
         if let celsius, celsius.isFinite {
-            samples.append(Sample(date: date, celsius: celsius))
+            storage.append(Sample(date: date, celsius: celsius))
         }
         let cutoff = date.addingTimeInterval(-window)
-        let firstKept = samples.firstIndex { $0.date >= cutoff } ?? samples.endIndex
-        samples.removeFirst(firstKept)
+        while head < storage.count && storage[head].date < cutoff {
+            head += 1
+        }
+        if head >= 64 && head * 2 >= storage.count {
+            storage.removeFirst(head)
+            head = 0
+        }
     }
 
     var latest: Double? { samples.last?.celsius }
-    var minimum: Double? { samples.map(\.celsius).min() }
-    var maximum: Double? { samples.map(\.celsius).max() }
-    var average: Double? {
-        samples.isEmpty ? nil : samples.reduce(0) { $0 + $1.celsius } / Double(samples.count)
+
+    var stats: Stats? {
+        let slice = samples
+        guard let first = slice.first else { return nil }
+        var low = first.celsius
+        var high = first.celsius
+        var sum = 0.0
+        for sample in slice {
+            let value = sample.celsius
+            if value < low { low = value }
+            if value > high { high = value }
+            sum += value
+        }
+        return Stats(latest: slice.last!.celsius, minimum: low,
+                     average: sum / Double(slice.count), maximum: high)
     }
+
+    var minimum: Double? { stats?.minimum }
+    var maximum: Double? { stats?.maximum }
+    var average: Double? { stats?.average }
 }

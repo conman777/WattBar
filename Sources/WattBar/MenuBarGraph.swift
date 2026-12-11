@@ -105,7 +105,30 @@ struct GraphHistory {
         let value: Double
     }
 
-    private(set) var samples: [GraphMetric: [Sample]] = [:]
+    private struct SampleBuffer {
+        var storage: [Sample] = []
+        var head = 0
+        var slice: ArraySlice<Sample> { storage[head...] }
+
+        mutating func append(_ sample: Sample) {
+            storage.append(sample)
+        }
+
+        mutating func prune(before cutoff: Date) {
+            while head < storage.count && storage[head].date < cutoff {
+                head += 1
+            }
+            if head >= 32 && head * 2 >= storage.count {
+                storage.removeFirst(head)
+                head = 0
+            }
+        }
+    }
+
+    private var buffers: [GraphMetric: SampleBuffer] = [:]
+    var samples: [GraphMetric: ArraySlice<Sample>] {
+        buffers.mapValues(\.slice)
+    }
     /// Largest magnitude seen for each bar metric.
     private(set) var peaks: [GraphMetric: Double]
     private var lastDate: Date?
@@ -118,21 +141,57 @@ struct GraphHistory {
         Int((date.timeIntervalSince1970 / duration).rounded(.down))
     }
 
-    mutating func add(_ values: [GraphMetric: Double?], at date: Date) {
+    private mutating func prepareForDate(_ date: Date) {
         // A clock set backwards would leave samples "in the future"; start over.
-        if let lastDate, date < lastDate { samples.removeAll() }
+        if let lastDate, date < lastDate { buffers.removeAll(keepingCapacity: true) }
         lastDate = date
-        for (metric, value) in values {
-            guard metric != .off, let value, value.isFinite else { continue }
-            samples[metric, default: []].append(Sample(date: date, value: value))
-            if metric.scaleFloor != nil, abs(value) > peaks[metric] ?? 0 {
-                peaks[metric] = abs(value)
-            }
+    }
+
+    private mutating func record(_ metric: GraphMetric, _ value: Double?, at date: Date) {
+        guard metric != .off, let value, value.isFinite else { return }
+        buffers[metric, default: SampleBuffer()].append(Sample(date: date, value: value))
+        if metric.scaleFloor != nil, abs(value) > peaks[metric] ?? 0 {
+            peaks[metric] = abs(value)
         }
+    }
+
+    private mutating func pruneAll(at date: Date) {
         let cutoff = date.addingTimeInterval(-Self.retention)
-        for metric in Array(samples.keys) {
-            samples[metric]?.removeAll { $0.date < cutoff }
+        var index = buffers.startIndex
+        while index != buffers.endIndex {
+            buffers.values[index].prune(before: cutoff)
+            buffers.formIndex(after: &index)
         }
+    }
+
+    mutating func add(_ values: [GraphMetric: Double?], at date: Date) {
+        prepareForDate(date)
+        for (metric, value) in values {
+            record(metric, value, at: date)
+        }
+        pruneAll(at: date)
+    }
+
+    /// Zero-dictionary-allocation fast path for live sensor ticks.
+    mutating func add(
+        systemDraw: Double?,
+        cpuTemperature: Double?,
+        cpuUsage: Double?,
+        memoryPressure: Double?,
+        gpuDraw: Double?,
+        networkDownload: Double?,
+        batteryFlow: Double?,
+        at date: Date
+    ) {
+        prepareForDate(date)
+        record(.systemDraw, systemDraw, at: date)
+        record(.cpuTemperature, cpuTemperature, at: date)
+        record(.cpuUsage, cpuUsage, at: date)
+        record(.memoryPressure, memoryPressure, at: date)
+        record(.gpuDraw, gpuDraw, at: date)
+        record(.networkDownload, networkDownload, at: date)
+        record(.batteryFlow, batteryFlow, at: date)
+        pruneAll(at: date)
     }
 
     /// Bucket averages, oldest first and newest (the current bucket) last;
@@ -147,11 +206,13 @@ struct GraphHistory {
         var sums = [Double](repeating: 0, count: count)
         var counts = [Int](repeating: 0, count: count)
         let newest = Self.bucket(now, duration: duration)
-        for sample in samples[metric] ?? [] {
-            let age = newest - Self.bucket(sample.date, duration: duration)
-            guard (0..<count).contains(age) else { continue }
-            sums[count - 1 - age] += sample.value
-            counts[count - 1 - age] += 1
+        if let slice = buffers[metric]?.slice {
+            for sample in slice {
+                let age = newest - Self.bucket(sample.date, duration: duration)
+                guard (0..<count).contains(age) else { continue }
+                sums[count - 1 - age] += sample.value
+                counts[count - 1 - age] += 1
+            }
         }
         return zip(sums, counts).map { $1 == 0 ? nil : $0 / Double($1) }
     }

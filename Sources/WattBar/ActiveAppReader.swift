@@ -1,14 +1,14 @@
-import Cocoa
+import Foundation
 
 final class ActiveAppReader {
-    func topApps(limit: Int = 5) -> [ActiveApp] {
+    func topApps(limit: Int = 5, appNames: [pid_t: String]) -> [ActiveApp] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
         process.arguments = ["-axo", "pid=,pcpu=,rss=,comm="]
 
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
@@ -21,7 +21,14 @@ final class ActiveAppReader {
         guard process.terminationStatus == 0,
               let output = String(data: data, encoding: .utf8) else { return [] }
         return Self.parse(output, limit: limit,
-            excludingPID: ProcessInfo.processInfo.processIdentifier, displayName: displayName)
+            excludingPID: ProcessInfo.processInfo.processIdentifier) { pid, command in
+            if let name = appNames[pid] { return name }
+            if let slash = command.lastIndex(of: "/") {
+                let tail = command[command.index(after: slash)...]
+                if !tail.isEmpty { return String(tail) }
+            }
+            return command
+        }
     }
 
     static func parse(_ output: String, limit: Int = 5, excludingPID: pid_t,
@@ -58,17 +65,6 @@ final class ActiveAppReader {
             }
             .prefix(limit)
             .map { $0 }
-    }
-
-    private func displayName(for pid: pid_t, command: String) -> String {
-        if let app = NSRunningApplication(processIdentifier: pid),
-           let name = app.localizedName,
-           !name.isEmpty {
-            return name
-        }
-
-        let lastPathComponent = URL(fileURLWithPath: command).lastPathComponent
-        return lastPathComponent.isEmpty ? command : lastPathComponent
     }
 }
 

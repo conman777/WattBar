@@ -10,6 +10,7 @@ struct PowerReading {
     let source: String
     let details: String
     let updatedAt: Date
+    let sampleUptime: TimeInterval
 }
 
 struct ActiveApp {

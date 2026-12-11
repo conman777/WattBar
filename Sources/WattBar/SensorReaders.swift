@@ -2,6 +2,8 @@ import Foundation
 
 // The C entry points are declared in Tools/WattBarSensors.h.
 final class GPUReader {
+    func reset() { wattbar_gpu_reset() }
+
     func read() -> Double? {
         let watts = wattbar_gpu_watts()
         return watts >= 0 ? watts : nil

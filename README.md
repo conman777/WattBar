@@ -15,7 +15,7 @@ The macOS version displays:
 - CPU temperature, with a chart of the last hour in the menu (kept in memory, so it restarts with the app)
 - Optional live download and upload speeds in the menu bar, with session totals in the menu
 - Fan speed in the menu, shown as off when the fan has stopped and hidden on fanless Macs
-- Left-click, right-click or Control-click opens the live panel; Show Icon Only remains in Menu Bar Display
+- Left-click toggles icon-only mode (minimizes/expands in the menu bar); right-click or Control-click opens the live panel; Show Icon Only also remains in Menu Bar Display
 - Click CPU to graph usage, then click again for temperature; Memory, GPU, System draw, Network and battery power flow select their matching graphs without closing the panel
 - The selected reading has an accent outline, and a small metric glyph identifies the menu bar graph
 - Optional accumulated energy, tracking time, and electricity costs

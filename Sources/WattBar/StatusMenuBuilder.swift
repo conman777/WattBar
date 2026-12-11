@@ -38,9 +38,10 @@ final class StatusMenuBuilder {
     let settings: AppSettings
     let snapshot: MenuSnapshot
     weak var actions: (any WattBarActions)?
-    private let formatter: DateFormatter = {
+    static let updatedAtFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
+        formatter.timeZone = .autoupdatingCurrent
         return formatter
     }()
 
@@ -56,7 +57,7 @@ final class StatusMenuBuilder {
 
         // Informational rows are view-backed items of one width; their titles
         // keep each section identifiable to tests and assistive technology.
-        let updated = snapshot.reading.map { formatter.string(from: $0.updatedAt) }
+        let updated = snapshot.reading.map { Self.updatedAtFormatter.string(from: $0.updatedAt) }
         let dashboard = DashboardView(snapshot: snapshot, updated: updated, now: Date())
         addPanel(dashboard,
                  title: updated.map { "Readings · \($0)" } ?? "Readings", to: menu)
@@ -94,6 +95,12 @@ final class StatusMenuBuilder {
         if let reading = snapshot.reading {
             details += [("Whole-device source", reading.source), ("Details", reading.details),
                         ("Power state", reading.powerState)]
+            if let adapter = reading.adapterInputWatts {
+                details.append(("Adapter input", formatWatts(adapter)))
+            }
+            if reading.batteryFlowWatts != nil {
+                details.append(("Battery flow", formatBatteryFlow(reading.batteryFlowWatts)))
+            }
         }
         details.append(("CPU usage", formatPercentage(snapshot.cpuUsage)))
         details.append(("Memory pressure", formatMemoryPressure(snapshot.memoryPressure)))
@@ -325,9 +332,8 @@ final class LiveMenuPanel {
     private weak var actions: (any WattBarActions)?
     private var hasBattery: Bool
     private var hoverTimer: Timer?
-    private let formatter: DateFormatter = {
-        let formatter = DateFormatter(); formatter.dateFormat = "HH:mm:ss"; return formatter
-    }()
+    private var mouseMonitor: Any?
+    private var lastMouseLocation: NSPoint?
 
     init(
         menu: NSMenu, dashboard: DashboardView, network: SummaryRowView, energy: SummaryRowView?,
@@ -341,25 +347,45 @@ final class LiveMenuPanel {
         syncSelection()
     }
 
-    deinit { hoverTimer?.invalidate() }
+    deinit {
+        hoverTimer?.invalidate()
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+    }
 
     func startTracking() {
         hoverTimer?.invalidate()
-        // Menu tracking does not reliably deliver tracking-area enter/exit events.
-        // One common-mode timer supplies hover without intercepting menu events.
-        let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            for view in [
-                self.dashboard.heroBlock, self.dashboard.flowBlock, self.dashboard.cpu,
-                self.dashboard.memory, self.dashboard.gpu, self.network,
-            ] {
-                guard let window = view.window else { view.updateHover(false); continue }
-                let point = view.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
-                view.updateHover(view.onPress != nil && window.isVisible && view.bounds.contains(point))
-            }
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor); self.mouseMonitor = nil }
+        lastMouseLocation = nil
+        // Event-driven monitor gives immediate hover response on mouse motion;
+        // a low-frequency fallback handles menu tracking / cursor warps where
+        // AppKit does not deliver mouseMoved events.
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
+        ) { [weak self] event in
+            self?.syncHover()
+            return event
         }
+        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            self?.syncHover()
+        }
+        timer.tolerance = 0.02
         hoverTimer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func syncHover() {
+        guard dashboard.window?.isVisible == true else { return }
+        let location = NSEvent.mouseLocation
+        guard location != lastMouseLocation else { return }
+        lastMouseLocation = location
+        for view in [
+            dashboard.heroBlock, dashboard.flowBlock, dashboard.cpu,
+            dashboard.memory, dashboard.gpu, network,
+        ] {
+            guard let window = view.window else { view.updateHover(false); continue }
+            let point = view.convert(window.convertPoint(fromScreen: location), from: nil)
+            view.updateHover(view.onPress != nil && window.isVisible && view.bounds.contains(point))
+        }
     }
 
     private func choose(_ metric: GraphMetric) {
@@ -387,8 +413,10 @@ final class LiveMenuPanel {
     }
 
     func update(_ snapshot: MenuSnapshot, now: Date = Date()) {
-        hasBattery = hasSystemBattery(snapshot.reading)
-        let updated = snapshot.reading.map { formatter.string(from: $0.updatedAt) }
+        let hasBattery = hasSystemBattery(snapshot.reading)
+        if self.hasBattery != hasBattery { lastMouseLocation = nil }
+        self.hasBattery = hasBattery
+        let updated = snapshot.reading.map { StatusMenuBuilder.updatedAtFormatter.string(from: $0.updatedAt) }
         dashboard.update(snapshot: snapshot, updated: updated, now: now)
         if let speed = snapshot.network {
             network.update(

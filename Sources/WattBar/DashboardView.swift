@@ -18,10 +18,25 @@ enum PanelMetrics {
     }
 }
 
+private struct MonospacedFontKey: Hashable {
+    let size: CGFloat
+    let weight: CGFloat
+}
+
+private var cachedMonospacedFonts: [MonospacedFontKey: NSFont] = [:]
+
+private func cachedMonospacedDigitFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+    let key = MonospacedFontKey(size: size, weight: weight.rawValue)
+    if let font = cachedMonospacedFonts[key] { return font }
+    let font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+    cachedMonospacedFonts[key] = font
+    return font
+}
+
 func panelLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular,
                 color: NSColor = .labelColor) -> NSTextField {
     let field = NSTextField(labelWithString: text)
-    field.font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+    field.font = cachedMonospacedDigitFont(size: size, weight: weight)
     field.setContentHuggingPriority(.defaultHigh, for: .horizontal)
     field.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
     field.textColor = color
@@ -48,7 +63,7 @@ func attributedLabel(_ text: NSAttributedString) -> NSTextField {
 /// A big value with a smaller dimmed unit after it, e.g. "42 W".
 func valueWithUnit(_ value: String, unit: String, size: CGFloat, weight: NSFont.Weight) -> NSAttributedString {
     let text = NSMutableAttributedString(string: value, attributes: [
-        .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight),
+        .font: cachedMonospacedDigitFont(size: size, weight: weight),
         .foregroundColor: NSColor.labelColor
     ])
     guard !unit.isEmpty else { return text }
@@ -57,6 +72,20 @@ func valueWithUnit(_ value: String, unit: String, size: CGFloat, weight: NSFont.
         .foregroundColor: NSColor.secondaryLabelColor
     ]))
     return text
+}
+
+/// An inline SF Symbol for attributed labels, centred on the font's capitals.
+/// Nil when the symbol is unavailable on this macOS, so callers drop the icon.
+func symbolAttachment(_ name: String, font: NSFont, color: NSColor, scale: CGFloat = 1) -> NSAttributedString? {
+    let configuration = NSImage.SymbolConfiguration(pointSize: font.pointSize * scale, weight: .semibold)
+        .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+    guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+        .withSymbolConfiguration(configuration) else { return nil }
+    let attachment = NSTextAttachment()
+    attachment.image = image
+    attachment.bounds = NSRect(x: 0, y: ((font.capHeight - image.size.height) / 2).rounded(),
+                               width: image.size.width, height: image.size.height)
+    return NSAttributedString(attachment: attachment)
 }
 
 /// Makes a panel view the shared width and the height its content needs. The
@@ -142,8 +171,12 @@ final class DashboardView: NSView {
     private let chart: TemperatureHistoryView
     private let compactTiles: Bool
     var onSelectMetric: ((GraphMetric) -> Void)?
-    private var selected: GraphMetric = .off
+    private(set) var selected: GraphMetric = .off
     private var cpuReadingLabel = ""
+    private var cpuUsage: Double?
+    private var cpuTemperature: Double?
+    /// The power state as words, without the icon's attachment character.
+    private(set) var stateText = ""
 
     init(snapshot: MenuSnapshot, updated: String?, now: Date) {
         compactTiles = snapshot.fanRPM == nil
@@ -199,6 +232,7 @@ final class DashboardView: NSView {
         cpu.graphSelected = metric == .cpuUsage || metric == .cpuTemperature
         memory.graphSelected = metric == .memoryPressure
         gpu.graphSelected = metric == .gpuDraw
+        refreshCPUTile()
         cpu.setAccessibilityLabel(
             (metric == .cpuUsage ? "Graph CPU temperature in the menu bar. " : "Graph CPU usage in the menu bar. ")
                 + cpuReadingLabel)
@@ -209,7 +243,8 @@ final class DashboardView: NSView {
         hero.attributedStringValue = valueWithUnit(
             reading?.systemWatts.map { String(format: "%.0f", $0) } ?? "--",
             unit: reading?.systemWatts == nil ? "" : "W", size: 30, weight: .semibold)
-        state.stringValue = reading?.powerState ?? "Measuring…"
+        stateText = reading?.powerState ?? "Measuring…"
+        state.attributedStringValue = Self.stateLabel(stateText, batteryFlowWatts: reading?.batteryFlowWatts)
         stamp.stringValue = updated.map { "updated \($0)" } ?? ""
         let parts = reading.map { PowerFlow.summary(for: $0) } ?? []
         flow.attributedStringValue = Self.flowText(parts)
@@ -220,29 +255,13 @@ final class DashboardView: NSView {
         flowBlock.setAccessibilityLabel(
             (hasSystemBattery(reading) ? "Graph Battery charge or drain in the menu bar. " : "")
                 + PowerFlow.summaryText(parts))
-        let load = snapshot.cpuUsage.map { String(format: "%.0f%%", $0) } ?? "--"
-        let temp = snapshot.cpuTemperature.map { String(format: "%.0f°C", $0) } ?? "--"
-        let cpuText = NSMutableAttributedString(
-            string: load + " · ",
-            attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: compactTiles ? 11 : 16, weight: .semibold),
-                .foregroundColor: NSColor.labelColor,
-            ])
-        cpuText.append(
-            NSAttributedString(
-                string: temp,
-                attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: compactTiles ? 11 : 16, weight: .semibold),
-                    .foregroundColor: StatusWarning.cpuIsHot(snapshot.cpuTemperature)
-                        ? NSColor.systemOrange : NSColor.labelColor,
-                ]))
+        cpuUsage = snapshot.cpuUsage
+        cpuTemperature = snapshot.cpuTemperature
         cpuReadingLabel =
             "CPU load \(formatPercentage(snapshot.cpuUsage)), CPU temperature \(formatCPUTemperature(snapshot.cpuTemperature))"
         cpu.show(
-            cpuText,
-            label:
-                "Graph CPU usage or temperature in the menu bar. CPU load \(formatPercentage(snapshot.cpuUsage)), CPU temperature \(formatCPUTemperature(snapshot.cpuTemperature))"
-        )
+            NSAttributedString(),
+            label: "Graph CPU usage or temperature in the menu bar. \(cpuReadingLabel)")
         memory.status = snapshot.memoryPressure?.level
         memory.show(
             valueWithUnit(
@@ -263,13 +282,91 @@ final class DashboardView: NSView {
         select(selected)
         setAccessibilityLabel(
             [
-                "System draw \(formatWatts(reading?.systemWatts))", state.stringValue, stamp.stringValue,
+                "System draw \(formatWatts(reading?.systemWatts))", stateText, stamp.stringValue,
                 PowerFlow.summaryText(parts).replacingOccurrences(of: "→", with: "to"), cpu.accessibilityLabel() ?? "",
                 "Memory pressure \(formatMemoryPressure(snapshot.memoryPressure))",
                 "GPU \(formatGPUWatts(snapshot.gpuWatts))",
                 fan?.accessibilityLabel() ?? "",
                 TemperatureHistoryView.accessibilityText(snapshot.temperatureHistory),
             ].joined(separator: ". "))
+    }
+
+    /// Load is the main figure, sharing the other tiles' size; temperature sits
+    /// top right. Whichever one the menu bar graphs takes the accent colour, and
+    /// temperature also gains a thermometer so the choice never rests on colour.
+    private func refreshCPUTile() {
+        let usageGraphed = selected == .cpuUsage
+        let temperatureGraphed = selected == .cpuTemperature
+        let figure = NSMutableAttributedString(attributedString: valueWithUnit(
+            cpuUsage.map { String(format: "%.0f", $0) } ?? "--", unit: cpuUsage == nil ? "" : "%",
+            size: 17, weight: .semibold))
+        if usageGraphed {
+            figure.addAttribute(.foregroundColor, value: NSColor.controlAccentColor,
+                                range: NSRange(location: 0, length: figure.length))
+        }
+        let font = cachedMonospacedDigitFont(size: 11, weight: temperatureGraphed ? .semibold : .medium)
+        let color: NSColor = StatusWarning.cpuIsHot(cpuTemperature)
+            ? .systemOrange : temperatureGraphed ? .controlAccentColor : .secondaryLabelColor
+        let accessory = NSMutableAttributedString()
+        if temperatureGraphed, let glyph = symbolAttachment("thermometer.medium", font: font, color: color) {
+            accessory.append(glyph)
+            accessory.append(NSAttributedString(string: " ", attributes: [.font: font]))
+        }
+        accessory.append(NSAttributedString(
+            string: cpuTemperature.map { String(format: "%.0f°", $0) } ?? "--°",
+            attributes: [.font: font, .foregroundColor: color]))
+        cpu.showFigure(figure, accessory: accessory)
+        cpu.graphedMetric = usageGraphed || temperatureGraphed ? selected : nil
+    }
+
+    /// A quiet SF Symbol for the power state; nil for states without one. The
+    /// desktop state has none: its long text already fills the header.
+    static func powerStateSymbol(_ state: String) -> (name: String, charging: Bool)? {
+        switch state {
+        case "Plugged in, charging": return ("bolt.fill", true)
+        case "Plugged in, full": return ("battery.100", false)
+        case "Plugged in": return ("powerplug.fill", false)
+        case "On battery": return ("battery.75", false)
+        default: return nil
+        }
+    }
+
+    static func stateLabel(_ state: String, batteryFlowWatts: Double? = nil) -> NSAttributedString {
+        let font = cachedMonospacedDigitFont(size: 11, weight: .regular)
+        let boldFont = cachedMonospacedDigitFont(size: 11, weight: .semibold)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .right
+        paragraph.lineBreakMode = .byTruncatingTail
+        let text = NSMutableAttributedString()
+        if let symbol = powerStateSymbol(state),
+           let glyph = symbolAttachment(symbol.name, font: font,
+                                        color: symbol.charging ? .systemGreen : .secondaryLabelColor, scale: 0.95) {
+            text.append(glyph)
+            text.append(NSAttributedString(string: " ", attributes: [.font: font]))
+        }
+        if let battery = batteryFlowWatts, battery >= 0.5, state == "Plugged in, charging" {
+            text.append(NSAttributedString(string: "Charging · ", attributes: [
+                .font: font, .foregroundColor: NSColor.secondaryLabelColor
+            ]))
+            text.append(NSAttributedString(string: String(format: "+%.0f W", battery), attributes: [
+                .font: boldFont, .foregroundColor: NSColor.systemGreen
+            ]))
+        } else if let battery = batteryFlowWatts, battery <= -0.5, state == "On battery" {
+            let drain = abs(battery)
+            let highDrain = drain.rounded() >= StatusWarning.batteryDrainWatts
+            text.append(NSAttributedString(string: "On battery · ", attributes: [
+                .font: font, .foregroundColor: NSColor.secondaryLabelColor
+            ]))
+            text.append(NSAttributedString(string: String(format: "−%.0f W", drain), attributes: [
+                .font: boldFont, .foregroundColor: highDrain ? NSColor.systemOrange : NSColor.secondaryLabelColor
+            ]))
+        } else {
+            text.append(NSAttributedString(string: state, attributes: [
+                .font: font, .foregroundColor: NSColor.secondaryLabelColor
+            ]))
+        }
+        text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
+        return text
     }
 
     private static func flowText(_ parts: [PowerFlow.Part]) -> NSAttributedString {
@@ -286,7 +383,7 @@ final class DashboardView: NSView {
                 NSAttributedString(
                     string: part.value,
                     attributes: [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+                        .font: cachedMonospacedDigitFont(size: 12, weight: .semibold),
                         .foregroundColor: part.tone == .charging
                             ? NSColor.systemGreen : part.tone == .draining ? NSColor.systemOrange : NSColor.labelColor,
                     ]))
@@ -297,16 +394,26 @@ final class DashboardView: NSView {
 
 final class TileView: GraphActionView {
     var status: MemoryPressureLevel? { didSet { needsDisplay = true } }
-    private let figure = attributedLabel(NSAttributedString())
+    /// Which reading the menu bar graphs, for tiles that offer more than one.
+    var graphedMetric: GraphMetric?
+    let figure = attributedLabel(NSAttributedString())
+    /// Small top-right reading, on the same line as the title; where Memory
+    /// puts its pressure dot.
+    let accessory = attributedLabel(NSAttributedString())
     init(title: String) {
         super.init(frame: .zero)
         let name = panelLabel(title, size: 11, color: .secondaryLabelColor)
-        for view in [name, figure] { view.translatesAutoresizingMaskIntoConstraints = false; addSubview(view) }
+        for view in [name, figure, accessory] { view.translatesAutoresizingMaskIntoConstraints = false; addSubview(view) }
         figure.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        accessory.setContentCompressionResistancePriority(.required, for: .horizontal)
+        accessory.setContentHuggingPriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
             name.topAnchor.constraint(equalTo: topAnchor, constant: 6),
             name.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             name.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -20),
+            name.trailingAnchor.constraint(lessThanOrEqualTo: accessory.leadingAnchor, constant: -4),
+            accessory.firstBaselineAnchor.constraint(equalTo: name.firstBaselineAnchor),
+            accessory.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             figure.topAnchor.constraint(equalTo: name.bottomAnchor),
             figure.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             figure.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
@@ -318,6 +425,9 @@ final class TileView: GraphActionView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     func show(_ text: NSAttributedString, label: String) {
         figure.attributedStringValue = text; setAccessibilityLabel(label)
+    }
+    func showFigure(_ text: NSAttributedString, accessory detail: NSAttributedString) {
+        figure.attributedStringValue = text; accessory.attributedStringValue = detail
     }
     override func draw(_ dirtyRect: NSRect) {
         PanelMetrics.tint.setFill(); NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
@@ -406,7 +516,7 @@ final class AppRowView: NSView {
     private let name = panelLabel("", size: PanelMetrics.menuFontSize)
     private let cpu = panelLabel("", size: 12)
     private let memory = panelLabel("", size: 12, color: .secondaryLabelColor)
-    private let bar = BarView()
+    let bar = BarView()
 
     init() {
         super.init(frame: .zero)
@@ -445,6 +555,7 @@ final class AppRowView: NSView {
         memory.stringValue = formatAppMemory(app.memoryMB)
         // One full core fills the bar; busier apps simply stay full.
         bar.fraction = CGFloat(max(0, min(1, app.cpu / 100)))
+        bar.warning = BarView.isRunaway(cpu: app.cpu)
         for view in [bar, cpu, memory] as [NSView] { view.isHidden = false }
         setAccessibilityLabel(description)
     }
@@ -459,6 +570,9 @@ final class AppRowView: NSView {
 
 final class BarView: NSView {
     var fraction: CGFloat = 0 { didSet { needsDisplay = true } }
+    /// Orange for apps burning a full core or more.
+    var warning = false { didSet { needsDisplay = true } }
+    static func isRunaway(cpu: Double) -> Bool { cpu.isFinite && cpu >= 100 }
 
     override func draw(_ dirtyRect: NSRect) {
         let radius = bounds.height / 2
@@ -467,7 +581,7 @@ final class BarView: NSView {
         guard fraction > 0 else { return }
         var filled = bounds
         filled.size.width = max(bounds.height, bounds.width * fraction)
-        NSColor.controlAccentColor.setFill()
+        (warning ? NSColor.systemOrange : NSColor.controlAccentColor).setFill()
         NSBezierPath(roundedRect: filled, xRadius: radius, yRadius: radius).fill()
     }
 }
