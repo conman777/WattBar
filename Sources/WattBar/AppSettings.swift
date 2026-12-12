@@ -5,6 +5,7 @@ enum DefaultsKey {
     static let showActiveApps = "showActiveApps"
     static let showMenuBarLabel = "showMenuBarLabel"
     static let compactMenuBar = "compactMenuBar"
+    static let compactStyle = "compactStyle"
     static let showChargingRate = "showChargingRate"
     static let showNetworkSpeeds = "showNetworkSpeeds"
     static let trackEnergyUsage = "trackEnergyUsage"
@@ -15,6 +16,28 @@ enum DefaultsKey {
     static let menuBarGraph = "menuBarGraph"
     static let menuBarGraphPeaks = "menuBarGraphPeaks"
     static let menuBarGraphStyle = "menuBarGraphStyle"
+}
+
+enum CompactStyle: String, CaseIterable {
+    case dial, numbersOnly, slim, flowTile
+
+    var title: String {
+        switch self {
+        case .dial: return "Dial"
+        case .flowTile: return "Flow Tile"
+        case .slim: return "Slim"
+        case .numbersOnly: return "Numbers Only"
+        }
+    }
+
+    var width: CGFloat {
+        switch self {
+        case .dial: return 24
+        case .flowTile: return 52
+        case .slim: return 36
+        case .numbersOnly: return 26
+        }
+    }
 }
 
 enum DefaultTariff {
@@ -34,6 +57,7 @@ final class AppSettings {
         var showActiveApps: Bool?
         var showMenuBarLabel: Bool?
         var compactMenuBar: Bool?
+        var compactStyle: CompactStyle?
         var showChargingRate: Bool?
         var showNetworkSpeeds: Bool?
         var trackEnergyUsage: Bool?
@@ -53,7 +77,13 @@ final class AppSettings {
                 object: defaults,
                 queue: nil
             ) { [weak self] _ in
-                self?.cache = Cache()
+                // Energy totals are saved on a worker. Keep cache mutation on
+                // the UI thread without blocking that worker during shutdown.
+                if Thread.isMainThread {
+                    self?.cache = Cache()
+                } else {
+                    DispatchQueue.main.async { [weak self] in self?.cache = Cache() }
+                }
             }
         }
     }
@@ -114,6 +144,21 @@ final class AppSettings {
         set {
             defaults.set(newValue, forKey: DefaultsKey.compactMenuBar)
             if cacheEnabled { cache.compactMenuBar = newValue }
+        }
+    }
+
+    // Keep the last compact choice when a left-click expands the readout.
+    var compactStyle: CompactStyle {
+        get {
+            if cacheEnabled, let cached = cache.compactStyle { return cached }
+            let raw = defaults.object(forKey: DefaultsKey.compactStyle) as? String
+            let resolved = raw.flatMap(CompactStyle.init(rawValue:)) ?? .dial
+            if cacheEnabled { cache.compactStyle = resolved }
+            return resolved
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: DefaultsKey.compactStyle)
+            if cacheEnabled { cache.compactStyle = newValue }
         }
     }
 

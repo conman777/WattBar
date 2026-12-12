@@ -15,13 +15,31 @@ The macOS version displays:
 - CPU temperature, with a chart of the last hour in the menu (kept in memory, so it restarts with the app)
 - Optional live download and upload speeds in the menu bar, with session totals in the menu
 - Fan speed in the menu, shown as off when the fan has stopped and hidden on fanless Macs
-- Left-click toggles icon-only mode (minimizes/expands in the menu bar); right-click or Control-click opens the live panel; Show Icon Only also remains in Menu Bar Display
-- Click CPU to graph usage, then click again for temperature; Memory, GPU, System draw, Network and battery power flow select their matching graphs without closing the panel
+- Click to switch between the dial and more numbers in the bar. On a MacBook with a camera cutout, WattBar hides the graph first, then the label and extra columns as needed to fit. Right-click or Control-click opens the dashboard and settings.
+- Option-click opens a small readings panel without resizing the bar. Option-click again, press Escape or click outside to dismiss.
+- Click the dial for system draw or the temperature reading for CPU temperature. CPU toggles between usage and temperature. Memory, GPU, Network and battery flow select their matching graphs without closing the panel.
 - The selected reading has an accent outline, and a small metric glyph identifies the menu bar graph
 - Optional accumulated energy, tracking time, and electricity costs
 - The most active applications by CPU and memory usage
 
 ## macOS menu bar and menu
+
+Choose a layout under **Menu Bar Display**. Compact layouts keep a fixed width
+as readings change. Clicking the expanded readout restores your last compact layout. Sizes refer to the artwork. macOS can add space around it.
+
+- **Dial (24 pt)** is the default compact layout. The center shows system
+  watts. The arc fills clockwise from 0 to 100 °C and turns orange at 85 °C.
+  The lower mark points up while charging and down while draining. It shows
+  the unit when idle. Hover for exact values or right-click for the dashboard.
+- **Numbers Only (26 pt)** stacks watts above CPU temperature.
+- **Slim (36 pt)** adds a battery arrow beside the two readings.
+- **Flow Tile (52 pt)** includes the battery charge or drain rate in watts.
+
+The readings panel fades in without moving the menu bar icons. It opens
+immediately when macOS Reduce Motion is enabled. Right-click for the
+exact battery rate under **Reading Details**. A hot CPU
+or critical memory pressure adds a red dot. A memory warning adds an orange dot.
+Hover over the dial to see which alerts are active.
 
 The full menu bar readout starts with a small graph of the last five minutes,
 followed by stacked columns: system draw over CPU temperature, then (optionally)
@@ -46,13 +64,26 @@ launches; battery charge/drain is drawn around a zero line, and CPU temperature
 over its recent range. The history itself is kept in memory and starts empty
 after launch.
 
-The menu opens with a dashboard: system draw, where the power is flowing (for
-example `Adapter 61 W → Mac 42 W · Battery +19 W`), CPU load, memory pressure,
-CPU temperature, GPU and fan tiles in two rows, and the CPU temperature chart.
-Memory has a green/yellow/red status dot for normal/warning/critical; the fan
-tile is omitted on fanless Macs. Network, energy and cost, and the busiest apps
-follow. **Reading Details** holds the telemetry source, battery details, power
-state, CPU usage, memory pressure and computer uptime.
+The dashboard pairs a larger dial with CPU temperature and power source.
+CPU load, memory pressure, GPU draw and fan speed share a row. The memory
+dot indicates normal, warning or critical pressure. Fanless Macs omit the fan.
+The temperature chart covers the last hour, followed by network activity,
+energy and cost, and the busiest apps. **Reading Details** holds the telemetry
+source, battery details, power state, CPU usage, memory pressure, computer
+uptime and last update time.
+
+### Refresh rate and power use
+
+**Settings › Refresh Interval** controls how often WattBar updates. Opening
+the dashboard refreshes the readings immediately. In macOS Low Power Mode,
+the closed menu updates at most once every 10 seconds. Opening it restores
+your chosen interval. A slower setting, such as 30 seconds, stays in effect.
+
+When all displays are asleep or your session is inactive, WattBar stops
+refreshing the interface and sampling CPU, GPU, memory, fans and network.
+If energy tracking is on, it continues to sample system power at most once
+every 10 seconds. With tracking off, the sensor timer stops. System sleep
+pauses all sampling. WattBar checks for sleeping displays at launch, too.
 
 ## macOS requirements
 

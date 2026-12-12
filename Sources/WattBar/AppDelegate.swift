@@ -1,6 +1,22 @@
 import Cocoa
 import ServiceManagement
 
+/// A nil schedule stops the sensor timer entirely.
+struct PollSchedule: Equatable {
+    let interval: TimeInterval
+    let leeway: TimeInterval
+    let energyOnly: Bool
+
+    init?(refreshInterval: TimeInterval, menuIsOpen: Bool, lowPower: Bool,
+          sleeping: Bool, displayUnavailable: Bool, trackEnergy: Bool) {
+        guard !sleeping, !displayUnavailable || trackEnergy else { return nil }
+        energyOnly = displayUnavailable
+        let reducePolling = energyOnly || (lowPower && !menuIsOpen)
+        interval = reducePolling ? max(10, refreshInterval) : refreshInterval
+        leeway = menuIsOpen && !energyOnly ? 0.05 : interval * 0.25
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBarActions {
     private enum SensorUpdate<T> {
         case unchanged
@@ -17,15 +33,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         var compactMenuBar: Bool
         var showNetworkSpeeds: Bool
         var graphMetric: GraphMetric
-        var trackEnergyUsage: Bool
         var menuIsOpen: Bool
-        var isSleeping: Bool
-        var isDisplayAsleep: Bool
+        var schedule: PollSchedule?
     }
 
     private struct PollResult {
         let reading: PowerReading
-        let displayAsleepOnly: Bool
+        let schedule: PollSchedule
         let gpuWatts: SensorUpdate<Double?>
         let temperature: SensorUpdate<Double?>
         let fanRPM: SensorUpdate<Double?>
@@ -35,7 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
     }
 
     private static let hiddenMetricInterval: TimeInterval = 14.5
-    private static let displaySleepEnergyInterval: TimeInterval = 10
 
     private let sensorQueue = DispatchQueue(label: "WattBar.sensors", qos: .utility)
     private let reader = SystemPowerReader()
@@ -46,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
     private let cpuUsageReader = CPUUsageReader()
     private let memoryPressureReader = MemoryPressureReader()
     private let activeAppLoader = ActiveAppLoader()
-    private let settings = AppSettings()
+    private let settings: AppSettings
     private lazy var energyTracker = EnergyTracker(defaults: settings.defaults, asyncPersistence: true)
     private var displayController: StatusDisplayController?
 
@@ -55,7 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
     private var pollTimer: DispatchSourceTimer?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isSleeping = false
-    private var isDisplayAsleep = false
+    private var powerObserver: NSObjectProtocol?
+    private var screensAsleep = false
+    private var sessionActive = true
+    private var displayUnavailable: Bool { screensAsleep || !sessionActive }
     private var sensorGeneration = 0
     private var instanceLock: InstanceLock?
     private var latestReading: PowerReading?
@@ -69,16 +85,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
     private var latestMemoryPressure: MemoryPressureReading?
     private var menuIsOpen = false
     private var livePanel: LiveMenuPanel?
+    private(set) var readingsPanel: ReadingsPanel?
 
     // Accessed strictly on sensorQueue.
     private var workerConfig = PollConfig(
         refreshInterval: 5, compactMenuBar: false, showNetworkSpeeds: false,
-        graphMetric: .systemDraw, trackEnergyUsage: false, menuIsOpen: false,
-        isSleeping: false, isDisplayAsleep: false
+        graphMetric: .systemDraw, menuIsOpen: false, schedule: nil
     )
     private var workerGeneration = 0
     private var lastBackgroundPollUptime: TimeInterval?
     private var initialFanChecked = false
+
+    init(settings: AppSettings = AppSettings()) {
+        self.settings = settings
+        super.init()
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         let bundleIdentifier = Bundle.main.bundleIdentifier ?? "local.codex.wattbar"
@@ -101,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         if let statusItem {
             displayController = StatusDisplayController(statusItem: statusItem, settings: settings)
         }
-        // Left-click minimizes/expands the bar readout; right-click or Control-click opens the panel.
+        // Left-click changes the inline detail level. Right-click opens the dashboard.
         let menu = NSMenu(title: "WattBar")
         if let statusItem { configureStatusMenu(item: statusItem, menu: menu) }
 
@@ -121,21 +142,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
                 self?.resumeAfterWake()
             },
             workspaceNotifications.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setDisplayAsleep(true)
+                self?.updateDisplayState(screensAsleep: true)
             },
             workspaceNotifications.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setDisplayAsleep(false)
+                self?.updateDisplayState(screensAsleep: false)
             },
             workspaceNotifications.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setDisplayAsleep(true)
+                self?.updateDisplayState(sessionActive: false)
             },
             workspaceNotifications.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                self?.setDisplayAsleep(false)
+                self?.updateDisplayState(screensAsleep: Self.allScreensAsleep, sessionActive: true)
             },
         ]
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in self?.syncWorkerConfig() }
+
+        // A launch with the display already off produces no sleep notification.
+        screensAsleep = Self.allScreensAsleep
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        sessionActive = session?[kCGSessionOnConsoleKey as String] as? Bool ?? true
         updateStatusTitle()
-        syncWorkerConfig(reschedule: true)
-        pollNow(forceAll: true)
+        syncWorkerConfig(pollNow: true)
+    }
+
+    private static var allScreensAsleep: Bool {
+        let screens = NSScreen.screens
+        return !screens.isEmpty && screens.allSatisfy { screen in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDisplayIsAsleep(id.uint32Value) != 0
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -145,93 +181,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         }
         let workspaceNotifications = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach { workspaceNotifications.removeObserver($0) }
+        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
         if instanceLock != nil { energyTracker.persist(synchronous: true) }
     }
 
     private func pauseForSleep() {
         isSleeping = true
+        readingsPanel?.dismiss(animated: false)
         energyTracker.pause()
         energyTracker.persist(synchronous: true)
-        syncWorkerConfig(reschedule: true)
+        syncWorkerConfig()
     }
 
     private func resumeAfterWake() {
         energyTracker.pause()
         sensorGeneration += 1
         isSleeping = false
-        isDisplayAsleep = false
-        let generation = sensorGeneration
-        let config = currentPollConfig()
-        sensorQueue.async { [weak self] in
-            guard let self else { return }
-            self.workerGeneration = generation
-            self.workerConfig = config
-            self.lastBackgroundPollUptime = nil
-            self.networkSpeedReader.reset()
-            self.cpuUsageReader.reset()
-            self.gpuReader.reset()
-            self.rescheduleTimerOnSensorQueue()
-            self.executePollOnSensorQueue(forceAll: true)
-        }
+        screensAsleep = Self.allScreensAsleep
+        syncWorkerConfig(pollNow: true, resetSensors: true)
     }
 
-    private func setDisplayAsleep(_ asleep: Bool) {
-        guard isDisplayAsleep != asleep else { return }
-        isDisplayAsleep = asleep
-        if asleep {
+    private func updateDisplayState(screensAsleep: Bool? = nil, sessionActive: Bool? = nil) {
+        let wasUnavailable = displayUnavailable
+        if let screensAsleep { self.screensAsleep = screensAsleep }
+        if let sessionActive { self.sessionActive = sessionActive }
+        guard wasUnavailable != displayUnavailable, !isSleeping else { return }
+        if displayUnavailable {
+            readingsPanel?.dismiss(animated: false)
             energyTracker.persist(synchronous: false)
         }
-        syncWorkerConfig(reschedule: true)
-        if !asleep && !isSleeping {
-            pollNow(forceAll: false)
-        }
+        syncWorkerConfig(pollNow: !displayUnavailable)
     }
 
     private func currentPollConfig() -> PollConfig {
-        PollConfig(
+        let showingReadings = menuIsOpen || readingsPanel != nil
+        return PollConfig(
             refreshInterval: settings.refreshInterval,
             compactMenuBar: settings.compactMenuBar,
             showNetworkSpeeds: settings.showNetworkSpeeds,
             graphMetric: settings.graphMetric,
-            trackEnergyUsage: settings.trackEnergyUsage,
-            menuIsOpen: menuIsOpen,
-            isSleeping: isSleeping,
-            isDisplayAsleep: isDisplayAsleep
+            menuIsOpen: showingReadings,
+            schedule: PollSchedule(refreshInterval: settings.refreshInterval, menuIsOpen: showingReadings,
+                                   lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                   sleeping: isSleeping, displayUnavailable: displayUnavailable,
+                                   trackEnergy: settings.trackEnergyUsage)
         )
     }
 
-    private func syncWorkerConfig(reschedule: Bool) {
+    private func syncWorkerConfig(pollNow: Bool = false, resetSensors: Bool = false) {
         let config = currentPollConfig()
         let generation = sensorGeneration
         sensorQueue.async { [weak self] in
             guard let self else { return }
+            let reschedule = self.workerConfig.schedule != config.schedule
             self.workerConfig = config
             self.workerGeneration = generation
-            if reschedule {
-                self.rescheduleTimerOnSensorQueue()
+            if resetSensors {
+                self.lastBackgroundPollUptime = nil
+                self.networkSpeedReader.reset()
+                self.cpuUsageReader.reset()
+                self.gpuReader.reset()
             }
+            if reschedule { self.rescheduleTimerOnSensorQueue() }
+            if pollNow { self.executePollOnSensorQueue(forceAll: true) }
         }
     }
 
     private func rescheduleTimerOnSensorQueue() {
         pollTimer?.cancel()
         pollTimer = nil
-
-        guard !workerConfig.isSleeping else { return }
-        if workerConfig.isDisplayAsleep && !workerConfig.trackEnergyUsage { return }
-
-        let interval: TimeInterval = workerConfig.isDisplayAsleep
-            ? Self.displaySleepEnergyInterval
-            : workerConfig.refreshInterval
-        let leeway: TimeInterval = workerConfig.menuIsOpen
-            ? 0.05
-            : workerConfig.isDisplayAsleep ? 2.5 : max(0.5, interval * 0.25)
+        guard let schedule = workerConfig.schedule else { return }
 
         let timer = DispatchSource.makeTimerSource(queue: sensorQueue)
         timer.schedule(
-            deadline: .now() + interval,
-            repeating: interval,
-            leeway: .milliseconds(Int((leeway * 1_000).rounded()))
+            deadline: .now() + schedule.interval,
+            repeating: schedule.interval,
+            leeway: .milliseconds(Int((schedule.leeway * 1_000).rounded()))
         )
         timer.setEventHandler { [weak self] in
             self?.executePollOnSensorQueue(forceAll: false)
@@ -240,31 +265,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         pollTimer = timer
     }
 
-    private func pollNow(forceAll: Bool) {
-        guard !isSleeping else { return }
-        let config = currentPollConfig()
-        let generation = sensorGeneration
-        sensorQueue.async { [weak self] in
-            guard let self else { return }
-            self.workerConfig = config
-            self.workerGeneration = generation
-            self.executePollOnSensorQueue(forceAll: forceAll)
-        }
-    }
-
     private func executePollOnSensorQueue(forceAll: Bool) {
         let config = workerConfig
-        guard !config.isSleeping else { return }
+        guard let schedule = config.schedule else { return }
         let generation = workerGeneration
-
-        if config.isDisplayAsleep {
-            guard config.trackEnergyUsage else { return }
-            let reading = reader.read(
-                maximumExternalAge: max(15, Self.displaySleepEnergyInterval * 2.5),
-                includeDetails: false
-            )
+        let maximumExternalAge = max(15, config.refreshInterval * 2.5)
+        if schedule.energyOnly {
+            let reading = reader.read(maximumExternalAge: maximumExternalAge, includeDetails: false)
             let result = PollResult(
-                reading: reading, displayAsleepOnly: true,
+                reading: reading, schedule: schedule,
                 gpuWatts: .unchanged, temperature: .unchanged, fanRPM: .unchanged,
                 networkSpeed: .unchanged, cpuUsage: .unchanged, memoryPressure: .unchanged
             )
@@ -287,7 +296,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         let needFan = forceAll || config.menuIsOpen || !initialFanChecked
         if needFan { initialFanChecked = true }
 
-        let maximumExternalAge = max(15, config.refreshInterval * 2.5)
         let reading = reader.read(maximumExternalAge: maximumExternalAge, includeDetails: includeDetails)
         let temperature = cpuTemperatureReader.read()
         let memoryPressure = memoryPressureReader.read()
@@ -297,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         let cpuUsage: SensorUpdate<Double?> = needCPU ? .updated(cpuUsageReader.read()) : .unchanged
 
         let result = PollResult(
-            reading: reading, displayAsleepOnly: false,
+            reading: reading, schedule: schedule,
             gpuWatts: gpuWatts, temperature: .updated(temperature), fanRPM: fanRPM,
             networkSpeed: networkSpeed, cpuUsage: cpuUsage, memoryPressure: .updated(memoryPressure)
         )
@@ -306,26 +314,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
 
     private func deliverPollResult(_ result: PollResult, generation: Int) {
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            guard let self, !self.isSleeping else { return }
-            guard self.sensorGeneration == generation else {
-                self.pollNow(forceAll: true)
-                return
-            }
+            guard let self, !self.isSleeping, self.sensorGeneration == generation else { return }
             self.applyPollResult(result)
         }
     }
 
     @objc func refresh() {
-        pollNow(forceAll: true)
+        syncWorkerConfig(pollNow: true)
     }
 
     private func applyPollResult(_ result: PollResult) {
         let reading = result.reading
-        let trackingInterval = result.displayAsleepOnly ? Self.displaySleepEnergyInterval : settings.refreshInterval
-        energyTracker.add(reading, enabled: settings.trackEnergyUsage, refreshInterval: trackingInterval)
+        energyTracker.add(reading, enabled: settings.trackEnergyUsage, refreshInterval: result.schedule.interval)
+        guard !result.schedule.energyOnly, !displayUnavailable else { return }
         latestReading = reading
-
-        if result.displayAsleepOnly { return }
 
         if case .updated(let value) = result.gpuWatts { latestGPUWatts = value }
         if case .updated(let value) = result.temperature {
@@ -353,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
 
         updateStatusTitle()
         if menuIsOpen { livePanel?.update(menuSnapshot()) }
+        readingsPanel?.readings.update(menuSnapshot())
     }
 
     @objc func quit() {
@@ -362,13 +365,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
     @objc func setRefreshInterval(_ sender: NSMenuItem) {
         guard let interval = sender.representedObject as? TimeInterval else { return }
         settings.refreshInterval = interval
-        syncWorkerConfig(reschedule: true)
+        syncWorkerConfig()
     }
 
     @objc func toggleActiveApps() {
         settings.showActiveApps.toggle()
         activeAppLoader.setEnabled(settings.showActiveApps, prefetch: menuIsOpen)
-        pollNow(forceAll: true)
     }
 
     @objc func toggleMenuBarLabel() {
@@ -393,9 +395,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
 
     @objc func handleStatusItemClick() {
         if Self.shouldOpenMenu(for: NSApp.currentEvent) {
+            readingsPanel?.dismiss(animated: false)
             openStatusMenu()
-        } else {
-            toggleCompactMenuBar()
+        } else if NSApp.currentEvent?.modifierFlags.contains(.option) != true {
+            readingsPanel?.dismiss(animated: false)
+            let compact = !settings.compactMenuBar
+            if let displayController {
+                displayController.transitionLayout { self.setCompactMenuBar(compact) }
+            } else {
+                setCompactMenuBar(compact)
+            }
+        } else if let readingsPanel {
+            readingsPanel.dismiss()
+        } else if let button = statusItem?.button, button.window != nil {
+            let builder = StatusMenuBuilder(settings: settings, snapshot: menuSnapshot(), actions: self)
+            let panel = ReadingsPanel(readings: builder.quickReadings())
+            panel.onDismiss = { [weak self] in
+                self?.readingsPanel = nil
+                self?.syncWorkerConfig()
+            }
+            readingsPanel = panel
+            panel.present(below: button)
+            syncWorkerConfig(pollNow: true)
         }
     }
 
@@ -406,11 +427,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         statusItem.button?.performClick(nil)
     }
 
-    @objc func toggleCompactMenuBar() {
-        settings.compactMenuBar.toggle()
-        syncWorkerConfig(reschedule: false)
+    @objc func setMenuBarLayout(_ sender: NSMenuItem) {
+        guard let selection = sender.representedObject else {
+            setCompactMenuBar(false)
+            return
+        }
+        guard let raw = selection as? String, let style = CompactStyle(rawValue: raw) else { return }
+        settings.compactStyle = style
+        setCompactMenuBar(true)
+    }
+
+    private func setCompactMenuBar(_ compact: Bool) {
+        settings.compactMenuBar = compact
         updateStatusTitle()
-        if !settings.compactMenuBar { pollNow(forceAll: true) }
+        syncWorkerConfig(pollNow: !compact)
     }
 
     @objc func toggleChargingRate() {
@@ -421,7 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
     @objc func setGraphMetric(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let metric = GraphMetric(rawValue: raw) else { return }
         settings.graphMetric = metric
-        syncWorkerConfig(reschedule: false)
+        syncWorkerConfig()
         livePanel?.syncSelection()
         updateStatusTitle()
     }
@@ -434,9 +464,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
 
     @objc func toggleNetworkSpeeds() {
         settings.showNetworkSpeeds.toggle()
-        syncWorkerConfig(reschedule: false)
         updateStatusTitle()
-        if settings.showNetworkSpeeds { pollNow(forceAll: true) }
+        syncWorkerConfig(pollNow: settings.showNetworkSpeeds && !settings.compactMenuBar)
     }
 
     @objc func toggleEnergyUsage() {
@@ -445,8 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
             energyTracker.pause()
             energyTracker.persist(synchronous: true)
         }
-        syncWorkerConfig(reschedule: true)
-        pollNow(forceAll: true)
+        syncWorkerConfig(pollNow: settings.trackEnergyUsage)
     }
 
     @objc func editTariffs() {
@@ -503,7 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         energyTracker.reset()
         energyTracker.persist(synchronous: true)
-        pollNow(forceAll: true)
+        syncWorkerConfig(pollNow: true)
     }
 
     @objc func toggleOpenAtLogin() {
@@ -544,8 +572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusMenu else { return }
         menuIsOpen = true
-        syncWorkerConfig(reschedule: true)
-        pollNow(forceAll: true)
+        syncWorkerConfig(pollNow: true)
         livePanel?.startTracking()
         displayController?.isMenuTracking = true
     }
@@ -555,7 +582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, WattBa
         statusItem?.menu = nil
         menuIsOpen = false
         livePanel = nil
-        syncWorkerConfig(reschedule: true)
+        syncWorkerConfig()
         displayController?.isMenuTracking = false
         updateStatusTitle()
     }

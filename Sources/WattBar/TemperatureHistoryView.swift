@@ -15,8 +15,7 @@ final class TemperatureHistoryView: NSView {
     init(history: TemperatureHistory, now: Date) {
         super.init(frame: NSRect(x: 0, y: 0, width: PanelMetrics.contentWidth, height: 0))
 
-        let minutes = Int(history.window / 60)
-        let title = panelLabel("CPU temp · last \(minutes) min", size: 11, weight: .semibold,
+        let title = panelLabel("CPU temperature", size: 11, weight: .semibold,
                                color: .secondaryLabelColor)
         let stats = history.stats
         let figures = [("min", stats?.minimum), ("avg", stats?.average), ("max", stats?.maximum)]
@@ -73,7 +72,7 @@ final class TemperatureHistoryView: NSView {
             text.append(NSAttributedString(string: (index > 0 ? "  " : "") + name + " ", attributes: [
                 .font: summaryLabelFont, .foregroundColor: NSColor.secondaryLabelColor
             ]))
-            text.append(NSAttributedString(string: value.map { String(format: "%.0f°", $0) } ?? "--", attributes: [
+            text.append(NSAttributedString(string: formatCPUTemperature(value, unavailable: "--", compact: true), attributes: [
                 .font: summaryValueFont,
                 .foregroundColor: NSColor.labelColor
             ]))
@@ -128,10 +127,6 @@ final class TemperatureChartView: NSView {
         let plot = NSRect(x: labelGutter, y: timeRow,
                           width: bounds.width - labelGutter, height: bounds.height - timeRow - 4)
 
-        // Same quiet tint as the dashboard tiles; resolved per appearance at draw time.
-        PanelMetrics.tint.setFill()
-        NSBezierPath(roundedRect: plot, xRadius: 6, yRadius: 6).fill()
-
         ("\(Int(history.window / 60)) min ago" as NSString)
             .draw(at: NSPoint(x: plot.minX, y: 0), withAttributes: axisAttributes)
         let nowLabel = "now" as NSString
@@ -139,6 +134,8 @@ final class TemperatureChartView: NSView {
                       withAttributes: axisAttributes)
 
         guard hasData, let stats = history.stats else {
+            PanelMetrics.tint.setFill()
+            NSBezierPath(roundedRect: plot, xRadius: 6, yRadius: 6).fill()
             let message = "Collecting readings…" as NSString
             let size = message.size(withAttributes: axisAttributes)
             message.draw(at: NSPoint(x: plot.midX - size.width / 2, y: plot.midY - size.height / 2),
@@ -165,7 +162,7 @@ final class TemperatureChartView: NSView {
         // Temperatures for the guides sit in the gutter, outside the clip.
         let guides = [low, (low + high) / 2, high]
         for value in guides {
-            let label = String(format: "%.0f°", value) as NSString
+            let label = formatCPUTemperature(value, compact: true) as NSString
             let size = label.size(withAttributes: axisAttributes)
             label.draw(at: NSPoint(x: labelGutter - size.width - 4, y: y(value) - size.height / 2),
                        withAttributes: axisAttributes)
@@ -234,12 +231,12 @@ final class TemperatureChartView: NSView {
         }
     }
 
-    /// Orange once the window has run hot, the accent colour while it is calm.
+    /// The dial reflects the current sample. The chart reflects the whole window.
     static func isHot(_ history: TemperatureHistory) -> Bool {
         StatusWarning.cpuIsHot(history.maximum) || StatusWarning.cpuIsHot(history.latest)
     }
 
     static func lineColor(for history: TemperatureHistory) -> NSColor {
-        isHot(history) ? .systemOrange : .controlAccentColor
+        isHot(history) ? PowerDial.hot : PowerDial.cool
     }
 }

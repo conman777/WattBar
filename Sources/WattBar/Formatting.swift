@@ -41,8 +41,9 @@ func formatWatts(_ watts: Double?) -> String {
     return String(format: "%.1f W", watts)
 }
 
-func formatWholeWatts(_ watts: Double) -> String {
-    String(format: "%.0f W", watts)
+// Match the dial's rounding at half units, including the 0.5 W flow threshold.
+func formatWholeWatts(_ watts: Double, compact: Bool = false) -> String {
+    String(format: compact ? "%.0fW" : "%.0f W", watts.rounded())
 }
 
 func formatEnergySummary(_ wattHours: Double) -> String {
@@ -123,7 +124,12 @@ func formatBatteryFlow(_ watts: Double?) -> String {
 }
 
 func formatMenuBarPowerFlow(adapterInputWatts: Double?, batteryFlowWatts: Double?) -> String {
-    PowerFlow(adapterInputWatts: adapterInputWatts, batteryFlowWatts: batteryFlowWatts).description
+    // VoiceOver retains the exact flow even when the bar only shows direction.
+    guard let batteryFlowWatts else {
+        return PowerFlow(adapterInputWatts: adapterInputWatts, batteryFlowWatts: nil).description
+    }
+    let adapter = adapterInputWatts.map { "Adapter \(formatWatts($0)) | " } ?? ""
+    return adapter + "Battery \(formatBatteryFlow(batteryFlowWatts))"
 }
 
 func formatNetworkSpeed(_ bytesPerSecond: Double?) -> String {
@@ -186,9 +192,9 @@ func formatGPUWatts(_ watts: Double?) -> String {
     return String(format: "%.1f W (estimated)", watts)
 }
 
-func formatCPUTemperature(_ celsius: Double?, unavailable: String = "unavailable") -> String {
+func formatCPUTemperature(_ celsius: Double?, unavailable: String = "unavailable", compact: Bool = false) -> String {
     guard let celsius else { return unavailable }
-    return String(format: "%.0f °C", celsius)
+    return String(format: compact ? "%.0f°" : "%.0f °C", celsius.rounded())
 }
 
 func formatFanSpeed(_ rpm: Double?) -> String {

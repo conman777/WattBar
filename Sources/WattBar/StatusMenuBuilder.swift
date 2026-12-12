@@ -2,7 +2,7 @@ import Cocoa
 import ServiceManagement
 
 @objc protocol WattBarActions: AnyObject {
-    func toggleCompactMenuBar()
+    func setMenuBarLayout(_ sender: NSMenuItem)
     func toggleNetworkSpeeds()
     func toggleActiveApps()
     func refresh()
@@ -49,6 +49,13 @@ final class StatusMenuBuilder {
         self.settings = settings
         self.snapshot = snapshot
         self.actions = actions
+    }
+
+    func quickReadings() -> LiveMenuPanel {
+        let updated = snapshot.reading.map { Self.updatedAtFormatter.string(from: $0.updatedAt) }
+        let dashboard = DashboardView(snapshot: snapshot, updated: updated, now: Date())
+        return LiveMenuPanel(menu: nil, dashboard: dashboard, network: networkRow(), energy: nil,
+                             settings: settings, actions: actions, snapshot: snapshot)
     }
 
     @discardableResult
@@ -238,8 +245,18 @@ final class StatusMenuBuilder {
 
     private func menuBarDisplayMenu() -> NSMenu {
         let menu = NSMenu(title: "Menu Bar Display")
-        addToggle("Show Icon Only", #selector(WattBarActions.toggleCompactMenuBar),
-                  isOn: settings.compactMenuBar, to: menu)
+        addSectionHeader("Layout", to: menu)
+        let selected: CompactStyle? = settings.compactMenuBar ? settings.compactStyle : nil
+        func addLayout(_ style: CompactStyle?) {
+            let title = style.map { "\($0.title) · \(Int($0.width)) pt" } ?? "Full"
+            let item = NSMenuItem(title: title, action: #selector(WattBarActions.setMenuBarLayout(_:)), keyEquivalent: "")
+            item.target = actions
+            item.representedObject = style?.rawValue
+            item.state = style == selected ? .on : .off
+            menu.addItem(item)
+        }
+        addLayout(nil)
+        for style in CompactStyle.allCases { addLayout(style) }
         menu.addItem(.separator())
         addSectionHeader("Full display shows", to: menu)
         addToggle("WattBar Label", #selector(WattBarActions.toggleMenuBarLabel),
@@ -337,12 +354,11 @@ final class LiveMenuPanel {
     private let settings: AppSettings
     private weak var actions: (any WattBarActions)?
     private var hasBattery: Bool
-    private var hoverTimer: Timer?
-    private var mouseMonitor: Any?
+    private var hoverObserver: CFRunLoopObserver?
     private var lastMouseLocation: NSPoint?
 
     init(
-        menu: NSMenu, detailsMenu: NSMenu? = nil, dashboard: DashboardView, network: SummaryRowView,
+        menu: NSMenu?, detailsMenu: NSMenu? = nil, dashboard: DashboardView, network: SummaryRowView,
         energy: SummaryRowView?, settings: AppSettings, actions: (any WattBarActions)?, snapshot: MenuSnapshot
     ) {
         self.menu = menu; self.detailsMenu = detailsMenu; self.dashboard = dashboard
@@ -355,29 +371,21 @@ final class LiveMenuPanel {
     }
 
     deinit {
-        hoverTimer?.invalidate()
-        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        if let hoverObserver { CFRunLoopObserverInvalidate(hoverObserver) }
     }
 
     func startTracking() {
-        hoverTimer?.invalidate()
-        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor); self.mouseMonitor = nil }
+        guard hoverObserver == nil else { return }
         lastMouseLocation = nil
-        // Event-driven monitor gives immediate hover response on mouse motion;
-        // a low-frequency fallback handles menu tracking / cursor warps where
-        // AppKit does not deliver mouseMoved events.
-        mouseMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]
-        ) { [weak self] event in
-            self?.syncHover()
-            return event
-        }
-        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+        // AppKit can consume movement inside its menu tracking loop. Check the
+        // pointer when that loop has handled events, without waking it on a timer.
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 0
+        ) { [weak self] _, _ in
             self?.syncHover()
         }
-        timer.tolerance = 0.02
-        hoverTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        hoverObserver = observer
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
     }
 
     private func syncHover() {
@@ -386,7 +394,7 @@ final class LiveMenuPanel {
         guard location != lastMouseLocation else { return }
         lastMouseLocation = location
         for view in [
-            dashboard.heroBlock, dashboard.flowBlock, dashboard.cpu,
+            dashboard.heroBlock, dashboard.temperatureBlock, dashboard.flowBlock, dashboard.cpu,
             dashboard.memory, dashboard.gpu, network,
         ] {
             guard let window = view.window else { view.updateHover(false); continue }

@@ -24,24 +24,29 @@ with `sysctl kern.memorystatus_vm_pressure_level kern.memorystatus_level` and
 Coverage includes 64-bit counters crossing 4 GiB, interface disconnect/reconnect,
 counter resets and unavailable samples, CPU tick deltas and resets, memory pressure
 percentage/level mapping (including unknown levels), idle-process RAM aggregation, energy
-persistence and pause/reset behavior, typed power-flow formatting and the menu's
+persistence and pause/reset behavior, Low Power Mode and display sleep schedules,
+energy integration across interval changes, typed power-flow formatting and the menu's
 flow line, menu-bar graph bucketing, scaling, style and settings (including fixed 0–100% CPU
-and memory graphs), warning tints, 2×2 sensor tiles with a fan and one row of three without,
-menu actions, compact/full display combinations, stable status-item width,
+and memory graphs), dial scale and warning tints, a single sensor row with or without a fan,
+menu actions, compact layout selection and restoration, stable status-item width,
 aligned menu-bar columns, view-backed menu sections, asynchronous loading and
 cancellation, CPU sensor metadata cache recovery, and fan speed readings
 (fanless, stopped and invalid values). The optional
 `--menu-tracking` check briefly opens a native test menu and verifies that
 asynchronous results and live panel values arrive before it closes, item/view identities
 and heights stay fixed, posted mouseDown/mouseUp clicks select exactly once on
-mouseUp without closing the menu, and left/right/Control-click open the status menu.
+mouseUp without closing the menu, and status clicks follow the selected layout.
 It briefly moves the pointer over the test controls to verify hover, then restores
-its original position.
+its original position. Left-click toggles the inline readout and restores the last compact layout.
+Option-click opens and dismisses the panel without resizing the status item.
+Right-click and Control-click each open the full menu.
 
 Set `WATTBAR_TEST_OUTPUT` to a directory to save PNG captures of the menu
 dashboard, menu sections and menu bar readout, in light and dark appearance.
 Includes normal/warning/critical memory panels (with and without a fan), and CPU
 normal/high plus memory normal/warning/critical/unknown graphs in both styles.
+Compact status images use the same renderer as the menu bar at 1× and 2×,
+including three-digit readings, alerts, missing sensors and highlights.
 
 The open panel updates its existing views on each refresh. Sensor row presence
 and view heights are fixed until the next open. The menu bar graph and values

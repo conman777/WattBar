@@ -5,6 +5,7 @@ final class EnergyTracker {
     private let asyncPersistence: Bool
     private let persistQueue = DispatchQueue(label: "WattBar.energy-persist", qos: .utility)
     private var lastPersistence: TimeInterval?
+    private var lastSampleInterval: TimeInterval?
     private var lastPersistedWh: Double
     private var lastPersistedSeconds: TimeInterval
     private(set) var accumulator: EnergyAccumulator
@@ -24,19 +25,29 @@ final class EnergyTracker {
 
     func add(_ reading: PowerReading, enabled: Bool, refreshInterval: TimeInterval) {
         guard enabled else {
-            accumulator.pause()
+            pause()
             return
         }
         let uptime = reading.sampleUptime
+        // The first reading after a speed-up can still be a full slow interval
+        // from its predecessor. System sleep explicitly clears the baseline.
+        let interval = max(lastSampleInterval ?? refreshInterval, refreshInterval)
+        lastSampleInterval = refreshInterval
         accumulator.addSample(watts: reading.systemWatts, at: uptime,
-            maximumInterval: max(5, refreshInterval * 2.5))
+            maximumInterval: max(5, interval * 2.5))
         if lastPersistence.map({ uptime - $0 >= 30 }) ?? true {
             persist(at: uptime, synchronous: !asyncPersistence)
         }
     }
 
-    func pause() { accumulator.pause() }
-    func reset() { accumulator.reset() }
+    func pause() {
+        lastSampleInterval = nil
+        accumulator.pause()
+    }
+    func reset() {
+        lastSampleInterval = nil
+        accumulator.reset()
+    }
 
     func persist(at uptime: TimeInterval = ProcessInfo.processInfo.systemUptime, synchronous: Bool = true) {
         let wattHours = accumulator.wattHours

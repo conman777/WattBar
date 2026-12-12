@@ -6,9 +6,11 @@ final class StatusDisplayController {
     private let settings: AppSettings
     private struct LayoutSettings {
         let compact, label, charging, network: Bool
+        let compactStyle: CompactStyle
         let metric: GraphMetric
         init(_ settings: AppSettings) {
             compact = settings.compactMenuBar; label = settings.showMenuBarLabel
+            compactStyle = settings.compactStyle
             charging = settings.showChargingRate; network = settings.showNetworkSpeeds
             metric = settings.graphMetric
         }
@@ -25,6 +27,7 @@ final class StatusDisplayController {
         }
     }
     private var compact: Bool { trackingLayout?.compact ?? settings.compactMenuBar }
+    private var compactStyle: CompactStyle { trackingLayout?.compactStyle ?? settings.compactStyle }
     private var showLabel: Bool { trackingLayout?.label ?? settings.showMenuBarLabel }
     private var showCharging: Bool { trackingLayout?.charging ?? settings.showChargingRate }
     private var showNetwork: Bool { trackingLayout?.network ?? settings.showNetworkSpeeds }
@@ -45,6 +48,8 @@ final class StatusDisplayController {
     private var lastAccessibilityLabel: String?
     private var lastRenderedSignature: RenderSignature?
     private var appearanceObservation: NSKeyValueObservation?
+    private var transitionWindow: NSWindow?
+    private var pendingImage: NSImage?
 
     private struct RenderSignature: Equatable {
         let appearance: NSAppearance.Name
@@ -66,7 +71,18 @@ final class StatusDisplayController {
         return configuredImage
     }()
 
-    init(statusItem: NSStatusItem, settings: AppSettings) {
+    private let availableWidth: () -> CGFloat
+    private var transitionWidth: CGFloat?
+
+    init(statusItem: NSStatusItem, settings: AppSettings, availableWidth: (() -> CGFloat)? = nil) {
+        self.availableWidth = availableWidth ?? { [weak statusItem] in
+            let window = statusItem?.button?.window
+            guard let area = (window?.screen ?? NSScreen.main)?.auxiliaryTopRightArea else { return .infinity }
+            // Allow for the gap beside the camera. Start narrow if macOS has
+            // already hidden the item and no longer gives us a usable frame.
+            guard let edge = window?.frame.maxX, edge > area.minX, edge <= area.maxX else { return 170 }
+            return floor(edge - area.minX) - 32
+        }
         self.statusItem = statusItem
         self.settings = settings
         if let button = statusItem.button {
@@ -79,6 +95,56 @@ final class StatusDisplayController {
 
     deinit {
         appearanceObservation?.invalidate()
+        transitionWindow?.orderOut(nil)
+    }
+
+    /// macOS slides the status item from its old left edge when its width changes.
+    /// Keep the smaller image at the fixed right edge until the new slot is ready.
+    func transitionLayout(_ change: () -> Void) {
+        // During a resize AppKit can briefly report the old origin with
+        // the new width. Keep live samples from requesting a second resize.
+        let limit = transitionWidth ?? availableWidth()
+        finishTransition()
+        transitionWidth = limit
+        defer { if transitionWindow == nil { transitionWidth = nil } }
+        guard hasContent, let button = statusItem.button, let window = button.window,
+              let before = button.image, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            change()
+            return
+        }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        change()
+        guard let after = button.image, before.size.width != after.size.width else { return }
+        let compact = before.size.width < after.size.width ? before : after
+        let frame = NSRect(x: anchor.maxX - compact.size.width, y: anchor.midY - compact.size.height / 2,
+                           width: compact.size.width, height: compact.size.height)
+        let overlay = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        overlay.backgroundColor = .clear
+        overlay.isOpaque = false
+        overlay.hasShadow = false
+        overlay.ignoresMouseEvents = true
+        overlay.animationBehavior = .none
+        overlay.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        overlay.collectionBehavior = [.transient, .fullScreenAuxiliary, .ignoresCycle]
+        overlay.contentView = NSImageView(image: compact)
+        transitionWindow = overlay
+        pendingImage = after
+        button.image = NSImage(size: after.size, flipped: false) { _ in true }
+        overlay.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self, weak overlay] in
+            guard let self, let overlay, self.transitionWindow === overlay else { return }
+            self.finishTransition()
+        }
+    }
+
+    private func finishTransition() {
+        guard let transitionWindow else { return }
+        transitionWindow.alphaValue = 0
+        transitionWindow.orderOut(nil)
+        statusItem.button?.image = pendingImage
+        pendingImage = nil
+        self.transitionWindow = nil
+        transitionWidth = nil
     }
 
     /// The readout as text, row by row; nil while the full readout is hidden.
@@ -88,8 +154,9 @@ final class StatusDisplayController {
 
     func update(reading latestReading: PowerReading?, gpuWatts latestGPUWatts: Double?, cpuTemperature latestCPUTemperature: Double?, fanRPM latestFanRPM: Double?, network latestNetworkSpeed: NetworkSpeedReading?, uptime: TimeInterval, graph: GraphHistory = GraphHistory(), cpuUsage: Double? = nil, memoryPressure: MemoryPressureReading? = nil) {
         guard let reading = latestReading else {
+            statusItem.button?.toolTip = nil
             applyStatusPresentation(
-                length: compact ? 28 : NSStatusItem.variableLength,
+                length: compact ? compactStyle.width : NSStatusItem.variableLength,
                 image: compact ? compactStatusImage : nil,
                 attributedTitle: NSAttributedString(
                     string: compact ? "" : "WattBar",
@@ -101,9 +168,11 @@ final class StatusDisplayController {
             return
         }
 
+        let system = "System \(formatWatts(reading.systemWatts))"
+        let temperature = formatCPUTemperature(latestCPUTemperature)
         let accessibleTitle = [
-            "System \(formatWatts(reading.systemWatts))",
-            "CPU temperature \(formatCPUTemperature(latestCPUTemperature))",
+            system,
+            "CPU temperature \(temperature)",
             "CPU usage \(formatPercentage(cpuUsage))",
             "Memory pressure \(formatMemoryPressure(memoryPressure))",
             "Fan \(formatFanSpeed(latestFanRPM))",
@@ -116,10 +185,26 @@ final class StatusDisplayController {
             "Computer uptime \(formatSystemUptime(uptime))"
         ].joined(separator: " | ")
 
+        if let button = statusItem.button {
+            var tip: String?
+            if compact && compactStyle == .dial {
+                tip = "\(system) · CPU \(temperature)"
+                if StatusWarning.cpuIsHot(latestCPUTemperature) {
+                    tip?.append(" (hot)")
+                }
+                if let flow = reading.batteryFlowWatts, abs(flow) >= 0.5 {
+                    tip?.append(" · \(formatBatteryFlow(flow))")
+                }
+                if let memoryPressure, memoryPressure.level == .warning || memoryPressure.level == .critical {
+                    tip?.append(" · Memory pressure \(formatMemoryPressure(memoryPressure))")
+                }
+            }
+            if button.toolTip != tip { button.toolTip = tip }
+        }
         guard !compact else {
             let tile = compactTile(reading: reading, cpuTemperature: latestCPUTemperature, memoryPressure: memoryPressure)
             applyStatusPresentation(
-                length: StatusContentView.compactLength,
+                length: tile.style.width,
                 image: nil,
                 attributedTitle: emptyAttributedTitle,
                 content: StatusContent(graph: nil, columns: [], compactTile: tile),
@@ -158,6 +243,7 @@ final class StatusDisplayController {
             alert = .none
         }
         return StatusContent.CompactTile(
+            style: compactStyle,
             flow: flow,
             systemWattsInt: reading.systemWatts.map { Int($0.rounded()) },
             cpuTemperatureInt: cpuTemperature.map { Int($0.rounded()) },
@@ -172,7 +258,7 @@ final class StatusDisplayController {
         typealias Field = StatusContent.Field
         let cpuHot = StatusWarning.cpuIsHot(cpuTemperature)
         var drainHigh = false
-        let gpu = gpuWatts.map { String(format: "%.0fW", $0) } ?? "--W"
+        let gpu = gpuWatts.map { formatWholeWatts($0, compact: true) } ?? "--W"
 
         // Each column reserves room for its widest usual reading (digits are
         // monospaced, so "888" covers any three-digit value). Without this the
@@ -183,8 +269,8 @@ final class StatusDisplayController {
             columns.append(.init(top: Field("WATT", "", .primary), bottom: nil, reserve: []))
         }
         columns.append(.init(
-            top: Field("SYS", reading.systemWatts.map { String(format: "%.0fW", $0) } ?? "--W", .primary),
-            bottom: Field("CPU", cpuTemperature.map { String(format: "%.0f°", $0) } ?? "--°", .primary, warning: cpuHot),
+            top: Field("SYS", reading.systemWatts.map { formatWholeWatts($0, compact: true) } ?? "--W", .primary),
+            bottom: Field("CPU", formatCPUTemperature(cpuTemperature, unavailable: "--°", compact: true), .primary, warning: cpuHot),
             reserve: [Field("SYS", "888W", .primary), Field("CPU", "88°", .primary)]
         ))
         if showCharging {
@@ -192,7 +278,7 @@ final class StatusDisplayController {
             drainHigh = StatusWarning.batteryDrainIsHigh(flow)
             let topField: Field
             if let charge = reading.batteryFlowWatts, charge >= 0.5 {
-                topField = Field("CHG", String(format: "+%.0fW", charge), .secondary, positive: true)
+                topField = Field("CHG", "+" + formatWholeWatts(charge, compact: true), .secondary, positive: true)
             } else {
                 topField = Field(flow.label, flow.compactValue, .secondary, warning: drainHigh)
             }
@@ -240,7 +326,17 @@ final class StatusDisplayController {
             scale: graph.scale(metric),
             tint: tint
         )
-        return StatusContent(graph: graphContent, columns: columns)
+        var content = StatusContent(graph: graphContent, columns: columns)
+        let limit = transitionWidth ?? availableWidth()
+        func fits() -> Bool {
+            ceil(StatusContentView.layout(content).width) + StatusContentView.horizontalPadding <= limit
+        }
+        if limit.isFinite {
+            if content.graph != nil && !fits() { content.graph = nil }
+            if showLabel && !fits() { content.columns.removeFirst() }
+            while content.columns.count > 1 && !fits() { content.columns.removeLast() }
+        }
+        return content
     }
 
     private func applyStatusPresentation(
@@ -301,6 +397,7 @@ final class StatusDisplayController {
             return
         }
 
+        finishTransition()
         hasContent = false
         lastRenderedSignature = nil
         let presentationChanged = button.image !== image
@@ -340,7 +437,8 @@ final class StatusDisplayController {
             scale: scale,
             appearance: appearance
         )
-        button.image = image
+        if transitionWindow == nil { button.image = image }
+        else { pendingImage = image }
     }
 }
 
@@ -404,20 +502,40 @@ struct StatusContent: Equatable {
             case charging(Int)
             case draining(Int)
             case neutral
+
+            var indicator: BatteryIndicator {
+                switch self {
+                case .neutral: return .idle
+                case .charging: return .up
+                case .draining(let watts):
+                    return .down(highDrain: StatusWarning.batteryDrainIsHigh(.discharge(Double(watts))))
+                }
+            }
         }
         enum Alert: Equatable { case none, warning, critical }
+        let style: CompactStyle
         let flow: Flow
         let systemWattsInt: Int?
         let cpuTemperatureInt: Int?
         let tempHot: Bool
         let alert: Alert
 
-        var systemWatts: String {
-            systemWattsInt.map { "\($0)W" } ?? "--W"
-        }
+        var dial: PowerDial { PowerDial(watts: systemWattsInt, temperature: cpuTemperatureInt) }
+        var systemWatts: String { dial.formattedPower }
 
         var cpuTemperature: String {
             cpuTemperatureInt.map { "\($0)°" } ?? "--°"
+        }
+
+        func visuallyEquals(_ other: CompactTile) -> Bool {
+            guard style == other.style, systemWattsInt == other.systemWattsInt,
+                  cpuTemperatureInt == other.cpuTemperatureInt, tempHot == other.tempHot,
+                  alert == other.alert else { return false }
+            switch style {
+            case .flowTile: return flow == other.flow
+            case .numbersOnly: return true
+            case .dial, .slim: return flow.indicator == other.flow.indicator
+            }
         }
     }
 
@@ -426,7 +544,10 @@ struct StatusContent: Equatable {
     var compactTile: CompactTile? = nil
 
     func visuallyEquals(_ other: StatusContent) -> Bool {
-        guard compactTile == other.compactTile, columns == other.columns else { return false }
+        if let compactTile, let otherTile = other.compactTile {
+            return compactTile.visuallyEquals(otherTile)
+        }
+        guard compactTile == nil, other.compactTile == nil, columns == other.columns else { return false }
         switch (graph, other.graph) {
         case (nil, nil): return true
         case let (a?, b?): return a.visuallyEquals(b)
@@ -449,7 +570,6 @@ struct StatusContent: Equatable {
 /// the menu bar's current appearance at every render, keeping Retina sharpness
 /// and warning tints without a template image flattening colours.
 final class StatusContentView: NSView {
-    static let compactLength: CGFloat = 52
     static let horizontalPadding: CGFloat = 6
     static let graphWidth: CGFloat = 26
     static let glyphWidth: CGFloat = 10
@@ -465,6 +585,16 @@ final class StatusContentView: NSView {
     static let secondaryFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
     static let compactWattsFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
     static let compactTempFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+    private static let narrowWattsFont: NSFont = {
+        let font = compactWattsFont
+        let traits: [NSFontDescriptor.TraitKey: CGFloat] = [
+            .width: NSFont.Width.condensed.rawValue, .weight: NSFont.Weight.semibold.rawValue
+        ]
+        return NSFont(descriptor: font.fontDescriptor.addingAttributes([.traits: traits]), size: font.pointSize)
+            ?? NSFont.systemFont(ofSize: font.pointSize, weight: .semibold, width: .condensed)
+    }()
+    private static let kilowattsFont = NSFont.systemFont(ofSize: 9, weight: .semibold, width: .compressed)
+    private static let narrowTempFont = NSFont.systemFont(ofSize: 9.5, weight: .medium, width: .condensed)
     static let compactTileFont7 = NSFont.monospacedDigitSystemFont(ofSize: 6.5, weight: .bold)
     static let compactTileFont8 = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .bold)
 
@@ -674,16 +804,108 @@ final class StatusContentView: NSView {
     }
 
     private func drawCompactTile(_ tile: StatusContent.CompactTile, in bounds: NSRect, cgContext: CGContext) {
-        let tileSize: CGFloat = 17
-        let gap: CGFloat = 3
-        let stackWidth: CGFloat = 27
-        let totalWidth = tileSize + gap + stackWidth
-        let originX = ((bounds.width - totalWidth) / 2).rounded()
-        let tileRect = NSRect(x: originX, y: ((bounds.height - tileSize) / 2).rounded(),
-                              width: tileSize, height: tileSize)
+        let foreground: NSColor = isHighlighted ? .selectedMenuItemTextColor : .labelColor
+        let temperature: NSColor = tile.tempHot ? .systemOrange
+            : (isHighlighted ? foreground : foreground.withAlphaComponent(0.85))
+        let textX: CGFloat
+        let dot: NSPoint
+        switch tile.style {
+        case .dial:
+            tile.dial.draw(in: bounds, context: cgContext, highlighted: isHighlighted, indicator: tile.flow.indicator)
+            if tile.alert != .none {
+                drawAlert(tile.alert, center: NSPoint(x: bounds.midX + 8, y: bounds.midY + 6),
+                          cutout: true, in: cgContext)
+            }
+            return
+        case .flowTile:
+            let rect = NSRect(x: 3, y: (bounds.midY - 8.5).rounded(), width: 17, height: 17)
+            drawFlowTile(tile.flow, in: rect, cgContext: cgContext)
+            textX = rect.maxX + 3
+            dot = NSPoint(x: rect.maxX - 0.75, y: rect.maxY - 0.75)
+        case .slim:
+            drawFlowIndicator(tile, midY: bounds.midY, foreground: foreground, cgContext: cgContext)
+            textX = 12
+            dot = NSPoint(x: 6, y: bounds.midY - 6.5)
+        case .numbersOnly:
+            textX = 2
+            dot = NSPoint(x: bounds.maxX - 4, y: bounds.midY - 5)
+        }
 
+        let centered = tile.style == .numbersOnly
+        let showAlert = tile.alert != .none
+        let top = bounds.midY + 1.5
+        let bottom = top - 10
+        let wattsFont: NSFont
+        switch tile.systemWattsInt ?? 0 {
+        case 1_000...: wattsFont = Self.kilowattsFont
+        case 100...: wattsFont = Self.narrowWattsFont
+        default: wattsFont = Self.compactWattsFont
+        }
+        let narrowTemp = (centered && showAlert) || (tile.cpuTemperatureInt ?? 0) >= 100
+        let tempFont = narrowTemp ? Self.narrowTempFont : Self.compactTempFont
+        drawText(tile.systemWatts, font: wattsFont, color: foreground, x: textX, baseline: top,
+                 centeredAt: centered ? bounds.midX : nil, in: cgContext)
+        drawText(tile.cpuTemperature, font: tempFont, color: temperature, x: textX, baseline: bottom,
+                 centeredAt: centered ? bounds.midX - (showAlert ? 3 : 0) : nil, in: cgContext)
+
+        if showAlert {
+            drawAlert(tile.alert, center: dot, cutout: tile.style == .flowTile, in: cgContext)
+        }
+    }
+
+    private func drawAlert(_ alert: StatusContent.CompactTile.Alert, center: NSPoint, cutout: Bool, in context: CGContext) {
+        let rect = NSRect(x: center.x - 2.25, y: center.y - 2.25, width: 4.5, height: 4.5)
+        if cutout {
+            context.saveGState()
+            context.setBlendMode(.clear)
+            context.fillEllipse(in: rect.insetBy(dx: -1, dy: -1))
+            context.restoreGState()
+        }
+        context.setFillColor((alert == .critical ? NSColor.systemRed : .systemOrange).cgColor)
+        context.fillEllipse(in: rect)
+    }
+
+    /// The arrow is cut out of the battery, so direction survives highlighting
+    /// and is readable without distinguishing the charging and drain colours.
+    private func drawFlowIndicator(_ tile: StatusContent.CompactTile, midY: CGFloat,
+                                   foreground: NSColor, cgContext: CGContext) {
+        let hasAlert = tile.alert != .none
+        let center = NSPoint(x: 6, y: midY + (hasAlert ? 3 : 0))
+        let indicator = tile.flow.indicator
+        let color: NSColor
+        switch indicator {
+        case .idle:
+            drawTileBolt(in: NSRect(x: center.x - 4, y: center.y - 5, width: 8, height: 10), color: foreground)
+            return
+        case .up: color = .systemGreen
+        case .down(let highDrain): color = highDrain ? .systemOrange : foreground
+        }
+        let h: CGFloat = hasAlert ? 10 : 13
+        let body = NSRect(x: center.x - 4, y: center.y - (h + 2) / 2, width: 8, height: h)
+        (isHighlighted ? foreground : color).setFill()
+        NSBezierPath(roundedRect: body, xRadius: 2, yRadius: 2).fill()
+        let cap = NSRect(x: body.midX - 2, y: body.maxY + 0.5, width: 4, height: 1.5)
+        NSBezierPath(roundedRect: cap, xRadius: 0.75, yRadius: 0.75).fill()
+
+        cgContext.saveGState()
+        cgContext.translateBy(x: body.midX, y: body.midY)
+        if indicator != .up { cgContext.scaleBy(x: 1, y: -1) }
+        cgContext.setBlendMode(.clear)
+        cgContext.setLineWidth(1.4)
+        cgContext.setLineCap(.round)
+        cgContext.setLineJoin(.round)
+        cgContext.move(to: CGPoint(x: 0, y: -2.75))
+        cgContext.addLine(to: CGPoint(x: 0, y: 2.75))
+        cgContext.move(to: CGPoint(x: -2, y: 0.5))
+        cgContext.addLine(to: CGPoint(x: 0, y: 2.75))
+        cgContext.addLine(to: CGPoint(x: 2, y: 0.5))
+        cgContext.strokePath()
+        cgContext.restoreGState()
+    }
+
+    private func drawFlowTile(_ flow: StatusContent.CompactTile.Flow, in tileRect: NSRect, cgContext: CGContext) {
         let tilePath = NSBezierPath(roundedRect: tileRect, xRadius: 4.5, yRadius: 4.5)
-        switch tile.flow {
+        switch flow {
         case .charging(let watts):
             (isHighlighted ? NSColor.selectedMenuItemTextColor.withAlphaComponent(0.25) : NSColor.systemGreen).setFill()
             tilePath.fill()
@@ -698,32 +920,6 @@ final class StatusContentView: NSView {
             tilePath.fill()
             drawTileBolt(in: tileRect, color: isHighlighted ? .selectedMenuItemTextColor : .labelColor)
         }
-
-        if tile.alert != .none {
-            // Badge dot anchored to the tile's top-right corner with a crisp cutout
-            // ring so it never collides with 3-digit wattages like "112W".
-            let dotSize: CGFloat = 4.5
-            let dotRect = NSRect(x: tileRect.maxX - dotSize + 1.5, y: tileRect.maxY - dotSize + 1.5,
-                                 width: dotSize, height: dotSize)
-            cgContext.saveGState()
-            cgContext.setBlendMode(.clear)
-            cgContext.fillEllipse(in: dotRect.insetBy(dx: -1, dy: -1))
-            cgContext.restoreGState()
-
-            let dotColor: NSColor = tile.alert == .critical ? .systemRed : .systemOrange
-            dotColor.setFill()
-            NSBezierPath(ovalIn: dotRect).fill()
-        }
-
-        let textX = originX + tileSize + gap
-        let topBaseline = bounds.midY + 1.5
-        let bottomBaseline = topBaseline - 10.0
-        let wattsColor: NSColor = isHighlighted ? .selectedMenuItemTextColor : .labelColor
-        let tempColor: NSColor = tile.tempHot ? .systemOrange
-            : (isHighlighted ? .selectedMenuItemTextColor : NSColor.labelColor.withAlphaComponent(0.85))
-
-        drawText(tile.systemWatts, font: Self.compactWattsFont, color: wattsColor, x: textX, baseline: topBaseline, in: cgContext)
-        drawText(tile.cpuTemperature, font: Self.compactTempFont, color: tempColor, x: textX, baseline: bottomBaseline, in: cgContext)
     }
 
     private func drawFlowTileContent(arrowUp: Bool, value: String, in rect: NSRect, color: NSColor, cgContext: CGContext) {
@@ -774,13 +970,15 @@ final class StatusContentView: NSView {
         bolt.fill()
     }
 
-    private func drawText(_ text: String, font: NSFont, color: NSColor, x: CGFloat, baseline: CGFloat, in cgContext: CGContext) {
+    private func drawText(_ text: String, font: NSFont, color: NSColor, x: CGFloat, baseline: CGFloat,
+                          centeredAt center: CGFloat? = nil, in cgContext: CGContext) {
         guard !text.isEmpty else { return }
         let attrs = [kCTFontAttributeName: font, kCTForegroundColorAttributeName: color.cgColor] as CFDictionary
         let attrString = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs)!
         let line = CTLineCreateWithAttributedString(attrString)
         cgContext.textMatrix = .identity
-        cgContext.textPosition = CGPoint(x: x, y: baseline)
+        let origin = center.map { ($0 - CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) / 2).rounded() } ?? x
+        cgContext.textPosition = CGPoint(x: origin, y: baseline)
         CTLineDraw(line, cgContext)
     }
 }
