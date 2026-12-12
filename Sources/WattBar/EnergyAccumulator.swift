@@ -3,7 +3,7 @@ import Foundation
 struct EnergyAccumulator {
     private(set) var wattHours: Double
     private(set) var activeSeconds: TimeInterval
-    private var previousSample: (watts: Double, date: Date)?
+    private var previousSample: (watts: Double, uptime: TimeInterval)?
 
     init(wattHours: Double, activeSeconds: TimeInterval) {
         self.wattHours = max(0, wattHours.isFinite ? wattHours : 0)
@@ -12,7 +12,7 @@ struct EnergyAccumulator {
 
     mutating func addSample(
         watts: Double?,
-        at date: Date,
+        at uptime: TimeInterval,
         maximumInterval: TimeInterval
     ) {
         guard let watts, watts.isFinite, watts >= 0 else {
@@ -21,11 +21,11 @@ struct EnergyAccumulator {
         }
 
         defer {
-            previousSample = (watts, date)
+            previousSample = (watts, uptime)
         }
 
         guard let previousSample else { return }
-        let elapsedSeconds = date.timeIntervalSince(previousSample.date)
+        let elapsedSeconds = uptime - previousSample.uptime
         guard elapsedSeconds > 0, elapsedSeconds <= maximumInterval else { return }
 
         let averageWatts = (previousSample.watts + watts) / 2

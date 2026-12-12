@@ -48,6 +48,17 @@ func networkTests() {
     let offline = tracker.sample([:], at: 16)!
     expect(offline.totalDownloadedBytes == 2100 && offline.downloadBytesPerSecond == 0, "No active interface must preserve totals")
 
+    _ = tracker.sample([1: counters(200, 100)], at: 18)
+    tracker.resetBaseline()
+    let wake = tracker.sample([1: counters(50_000, 20_000)], at: 19)!
+    expect(wake.downloadBytesPerSecond == 0 && wake.uploadBytesPerSecond == 0
+           && wake.totalDownloadedBytes == 2100 && wake.totalUploadedBytes == 100,
+           "The wake sample starts fresh and preserves network totals")
+    let afterWake = tracker.sample([1: counters(50_200, 20_100)], at: 21)!
+    expect(afterWake.downloadBytesPerSecond == 100 && afterWake.uploadBytesPerSecond == 50
+           && afterWake.totalDownloadedBytes == 2300 && afterWake.totalUploadedBytes == 200,
+           "Network rates and totals resume from the wake baseline")
+
     func message(index: UInt16, flags: Int32, received: UInt64, sent: UInt64, linkType: Int32 = IFT_ETHER) -> Data {
         var header = if_msghdr2()
         header.ifm_msglen = UInt16(MemoryLayout<if_msghdr2>.size)
@@ -82,6 +93,11 @@ func systemUsageTests() {
     expect(cpu.sample(CPUTicks(user: 120, system: 110, nice: 20, idle: 850)) == nil, "Zero total ticks are unavailable")
     expect(cpu.sample(CPUTicks(user: 120, system: 110, nice: 20, idle: 950)) == 0, "Idle CPU is zero percent")
     expect(cpu.sample(CPUTicks(user: 220, system: 110, nice: 20, idle: 950)) == 100, "Fully busy CPU is 100 percent")
+    cpu.resetBaseline()
+    expect(cpu.sample(CPUTicks(user: 320, system: 210, nice: 30, idle: 1050)) == nil,
+           "The wake sample starts a fresh CPU baseline even when tick counts increased")
+    expect(cpu.sample(CPUTicks(user: 340, system: 220, nice: 40, idle: 1110)) == 40,
+           "CPU usage resumes from the wake baseline")
     expect(cpu.sample(nil) == nil && cpu.sample(baseline) == nil, "A failed CPU query resets the baseline")
     for reset in [CPUTicks(user: 99, system: 100, nice: 10, idle: 790),
                   CPUTicks(user: 100, system: 99, nice: 10, idle: 790),
@@ -112,7 +128,7 @@ func systemUsageTests() {
 func loaderTests() {
     let gate = DispatchSemaphore(value: 0)
     let entered = DispatchSemaphore(value: 0)
-    let loader = ActiveAppLoader {
+    let loader = ActiveAppLoader { _ in
         precondition(!Thread.isMainThread, "Process enumeration must run off the UI thread")
         entered.signal()
         gate.wait()
@@ -135,6 +151,10 @@ func loaderTests() {
     expect(loader.apps?.first?.name == "Background result", "Re-enabling must load a fresh result")
     loader.refreshIfNeeded()
     expect(!loader.isLoading, "Fresh results must be cached")
+
+    let lazyLoader = ActiveAppLoader { _ in [ActiveApp(name: "Lazy", cpu: 5, memoryMB: 50)] }
+    lazyLoader.setEnabled(true, prefetch: false)
+    expect(!lazyLoader.isLoading && lazyLoader.apps == nil, "Deferred enable must not spawn process enumeration until menu open")
 }
 
 func appTests() {
@@ -153,10 +173,32 @@ func appTests() {
 }
 
 let testDate = Date(timeIntervalSince1970: 1000)
-func reading(_ watts: Double?, at seconds: TimeInterval = 0) -> PowerReading {
+func reading(_ watts: Double?, at uptime: TimeInterval = 0, wallTime: TimeInterval? = nil) -> PowerReading {
     PowerReading(systemWatts: watts, adapterInputWatts: 65, powerState: "Plugged in, charging",
         batteryFlowWatts: 20, source: "Test telemetry", details: "Battery 50%",
-        updatedAt: testDate.addingTimeInterval(seconds))
+        updatedAt: testDate.addingTimeInterval(wallTime ?? uptime), sampleUptime: uptime)
+}
+func pollingTests() {
+    func schedule(_ interval: TimeInterval = 2, menu: Bool = false, saving: Bool = false,
+                  sleeping: Bool = false, hidden: Bool = false, tracking: Bool = true) -> PollSchedule? {
+        PollSchedule(refreshInterval: interval, menuIsOpen: menu, lowPower: saving,
+                     sleeping: sleeping, displayUnavailable: hidden, trackEnergy: tracking)
+    }
+    expect(schedule(sleeping: true) == nil && schedule(menu: true, sleeping: true, hidden: true) == nil,
+           "System sleep suspends all sampling, including energy tracking")
+    expect(schedule(hidden: true, tracking: false) == nil,
+           "An unavailable display with tracking disabled needs no timer")
+    let dark = schedule(hidden: true)!
+    expect(dark.energyOnly && dark.interval == 10 && dark.leeway == 2.5 && schedule(menu: true, hidden: true) == dark,
+           "Display sleep only needs occasional power samples, even with an open panel")
+    expect(schedule()?.interval == 2 && schedule(tracking: false)?.energyOnly == false,
+           "Visible readings respect the configured interval independently of tracking")
+    expect(schedule(saving: true)?.interval == 10 && schedule(saving: true)?.energyOnly == false,
+           "Low Power Mode slows the bar while retaining live readings")
+    expect(schedule(menu: true, saving: true)?.interval == 2 && schedule(menu: true, saving: true)?.leeway == 0.05,
+           "Opening the menu restores the requested rate and tight timing")
+    expect(schedule(30, saving: true)?.interval == 30 && schedule(30, hidden: true)?.interval == 30,
+           "Saving power never speeds up an already slow timer")
 }
 func energyTests() {
     let defaults = InMemoryDefaults()
@@ -173,7 +215,9 @@ func energyTests() {
     tracker.add(reading(60, at: 100), enabled: true, refreshInterval: 5)
     expect(tracker.accumulator.activeSeconds == 66, "Do not integrate long sleep gaps")
     tracker.pause()
-    tracker.persist()
+    tracker.add(reading(120, at: 102), enabled: true, refreshInterval: 5)
+    expect(tracker.accumulator.activeSeconds == 66, "Pausing on wake discards even a short interval across sleep")
+    tracker.persist(at: 102)
     let reopened = EnergyTracker(defaults: defaults)
     expect(abs(reopened.accumulator.wattHours - 12.1) < 0.000001, "Persist values across launches")
     reopened.add(reading(60, at: 110), enabled: false, refreshInterval: 5)
@@ -182,6 +226,28 @@ func energyTests() {
     reopened.reset()
     reopened.persist()
     expect(defaults.double(forKey: DefaultsKey.accumulatedEnergyWh) == 0 && defaults.double(forKey: DefaultsKey.accumulatedTrackingSeconds) == 0, "Reset both totals")
+
+    let clockDefaults = InMemoryDefaults()
+    let clockTracker = EnergyTracker(defaults: clockDefaults)
+    clockTracker.add(reading(30, at: 100), enabled: true, refreshInterval: 15)
+    clockTracker.add(reading(90, at: 110, wallTime: 10_000), enabled: true, refreshInterval: 15)
+    clockTracker.add(reading(30, at: 120, wallTime: -500), enabled: true, refreshInterval: 15)
+    expect(clockTracker.accumulator.activeSeconds == 20 && abs(clockTracker.accumulator.wattHours - 1.0 / 3) < 0.000001,
+           "Energy integrates monotonic intervals across forward and backward wall-clock changes")
+    expect(clockDefaults.double(forKey: DefaultsKey.accumulatedTrackingSeconds) == 0,
+           "A jump forward in wall time does not trigger early persistence")
+    clockTracker.add(reading(30, at: 130, wallTime: -490), enabled: true, refreshInterval: 15)
+    expect(clockDefaults.double(forKey: DefaultsKey.accumulatedTrackingSeconds) == 30,
+           "Persistence fires at 30 seconds of uptime despite a wall-clock setback")
+
+    let adaptive = EnergyTracker(defaults: InMemoryDefaults())
+    adaptive.add(reading(36, at: 0), enabled: true, refreshInterval: 2)
+    adaptive.add(reading(36, at: 10), enabled: true, refreshInterval: 10)
+    adaptive.add(reading(36, at: 18), enabled: true, refreshInterval: 2)
+    expect(adaptive.accumulator.activeSeconds == 18 && abs(adaptive.accumulator.wattHours - 0.18) < 0.000001,
+           "Both sides of a low-power interval contribute to the energy total")
+    adaptive.add(reading(36, at: 26), enabled: true, refreshInterval: 2)
+    expect(adaptive.accumulator.activeSeconds == 18, "Gap detection returns to the fast interval after one sample")
 }
 func formattingTests() {
     expect(formatStackedNetworkSpeed(500) == "500B" && formatStackedNetworkSpeed(1_500) == "2K", "Small speeds stay within three digits")
@@ -207,6 +273,52 @@ func historyTests() {
     expect(flat.low == 45 && flat.high == 55, "Flat readings still get a 10° axis")
     let wide = TemperatureChartView.scale(minimum: 41, maximum: 88)
     expect(wide.low == 35 && wide.high == 90, "Axis rounds to 5° steps around the readings")
+    var calm = TemperatureHistory(window: 600)
+    calm.add(58, at: testDate); calm.add(62, at: testDate.addingTimeInterval(10))
+    expect(!TemperatureChartView.isHot(calm) && TemperatureChartView.lineColor(for: calm) == PowerDial.cool,
+           "A calm temperature window matches the dial")
+    var peaked = calm
+    peaked.add(86, at: testDate.addingTimeInterval(20)); peaked.add(60, at: testDate.addingTimeInterval(30))
+    expect(TemperatureChartView.isHot(peaked) && TemperatureChartView.lineColor(for: peaked) == PowerDial.hot,
+           "A hot peak in the window turns the chart orange")
+    var nearly = TemperatureHistory(window: 600)
+    nearly.add(84.4, at: testDate)
+    expect(!TemperatureChartView.isHot(nearly), "Hot follows the rounded warning threshold")
+
+    var rolling = TemperatureHistory(window: 60)
+    for step in 0..<250 {
+        rolling.add(Double(40 + (step % 20)), at: testDate.addingTimeInterval(Double(step) * 2))
+    }
+    let stats = rolling.stats!
+    expect(rolling.samples.count == 31 && stats.minimum == rolling.minimum
+           && stats.maximum == rolling.maximum && stats.average == rolling.average
+           && stats.latest == rolling.latest,
+           "Compacted temperature history retains exact rolling window and single-pass stats")
+}
+
+func dashboardPolishTests() {
+    expect(PowerDial(watts: 25, temperature: 52).fraction == 0.52
+           && PowerDial(watts: 80, temperature: 52).fraction == 0.52
+           && PowerDial(watts: 25, temperature: nil).fraction == nil,
+           "Only CPU temperature sets the arc. Missing samples leave the track empty")
+    expect(PowerDial(watts: 25, temperature: 84).tint == PowerDial.cool
+           && PowerDial(watts: 25, temperature: 85).tint == PowerDial.hot,
+           "The dial changes colour at the same threshold as the temperature warning")
+    expect(DashboardView.powerStateSymbol("Plugged in, charging")! == ("bolt.fill", true)
+           && DashboardView.powerStateSymbol("Plugged in, full")! == ("battery.100", false)
+           && DashboardView.powerStateSymbol("Plugged in")! == ("powerplug.fill", false)
+           && DashboardView.powerStateSymbol("On battery")! == ("battery.75", false),
+           "Each power state has its own quiet symbol; only charging is green")
+    expect(DashboardView.powerStateSymbol("Measuring…") == nil && DashboardView.powerStateSymbol("Charging") == nil
+           && DashboardView.powerStateSymbol(PowerReading.desktopState) == nil, "Desktop and unknown states get no icon")
+    expect(BarView.isRunaway(cpu: 100) && BarView.isRunaway(cpu: 138) && !BarView.isRunaway(cpu: 99.6)
+           && !BarView.isRunaway(cpu: .nan), "Apps at a full core or more are flagged")
+    expect(DashboardView.stateLabel("Plugged in, charging", batteryFlowWatts: 46.4).string.contains("Charging · +46 W"),
+           "Charging header shows live charge rate")
+    expect(DashboardView.stateLabel("On battery", batteryFlowWatts: -24.2).string.contains("On battery · −24 W"),
+           "Battery header shows live discharge rate")
+    expect(!DashboardView.stateLabel("Plugged in, full", batteryFlowWatts: 0.2).string.contains("·"),
+           "Full battery header stays concise")
 }
 func flowTests() {
     let adapter = PowerFlow(adapterInputWatts: 65, batteryFlowWatts: -10)
@@ -250,6 +362,17 @@ func graphTests() {
     expect(graph.samples[.systemDraw]?.count == 2, "Samples older than the graph are dropped")
     graph.add([.systemDraw: 7], at: start)
     expect(graph.samples[.systemDraw]?.map(\.value) == [7], "A clock moved backwards restarts the graph")
+    var pruned = GraphHistory()
+    pruned.add([.systemDraw: 80, .gpuDraw: 12], at: start)
+    pruned.add([.systemDraw: 20], at: start.addingTimeInterval(5))
+    pruned.add([.systemDraw: 30], at: start.addingTimeInterval(10))
+    pruned.add([:], at: start.addingTimeInterval(GraphHistory.retention))
+    expect(pruned.samples[.systemDraw]?.map(\.value) == [80, 20, 30] && pruned.samples[.gpuDraw]?.count == 1,
+           "A sample exactly at the retention cutoff is kept")
+    pruned.add([.cpuUsage: 40], at: start.addingTimeInterval(GraphHistory.retention + 10))
+    expect(pruned.samples[.systemDraw]?.map(\.value) == [30] && pruned.samples[.gpuDraw]?.isEmpty == true
+           && pruned.samples[.cpuUsage]?.map(\.value) == [40] && pruned.scale(.systemDraw) == 80,
+           "Prune expired prefixes across metrics while preserving current samples and peaks")
     for interval in [2.0, 5, 10, 30] {
         var timed = GraphHistory()
         for step in 0..<Int(300 / interval) { timed.add([.systemDraw: 20], at: start.addingTimeInterval(Double(step) * interval)) }
@@ -302,7 +425,7 @@ func graphSettingTests() {
     defaults.set(["systemDraw": "bad", "gpuDraw": -1, "nonsense": 4], forKey: DefaultsKey.menuBarGraphPeaks)
     expect(settings.graphPeaks.isEmpty, "Invalid stored peaks are ignored")
     let desktop = PowerReading(systemWatts: 30, adapterInputWatts: nil, powerState: PowerReading.desktopState,
-        batteryFlowWatts: nil, source: "Test", details: "", updatedAt: testDate)
+        batteryFlowWatts: nil, source: "Test", details: "", updatedAt: testDate, sampleUptime: 0)
     expect(!hasSystemBattery(desktop) && !hasSystemBattery(nil) && hasSystemBattery(reading(20)), "Detect Macs with a battery")
     expect(settings.graphStyle == .line, "The graph is a line by default")
     settings.graphStyle = .bars
@@ -311,6 +434,17 @@ func graphSettingTests() {
     expect(settings.graphStyle == .line, "An unknown stored style falls back to line")
     expect(GraphMetric.batteryFlow.resolved(hasBattery: false) == .systemDraw && GraphMetric.batteryFlow.resolved(hasBattery: true) == .batteryFlow
            && GraphMetric.off.resolved(hasBattery: false) == .off, "Battery Charge/Drain falls back to System Draw without a battery")
+
+    // Zero-dictionary fast path and pixel-tolerance visual equality.
+    var fastGraph = GraphHistory()
+    fastGraph.add(systemDraw: 25, cpuTemperature: 52, cpuUsage: 30, memoryPressure: 40,
+                  gpuDraw: 4, networkDownload: 500_000, batteryFlow: 10, at: testDate)
+    expect(fastGraph.bars(.systemDraw, now: testDate).last == 25 && fastGraph.bars(.gpuDraw, now: testDate).last == 4,
+           "Zero-allocation GraphHistory fast path records all metrics")
+    let g1 = StatusContent.Graph(metric: .systemDraw, style: .line, bars: [10.0, 20.0], scale: 100, tint: .monochrome)
+    let g2 = StatusContent.Graph(metric: .systemDraw, style: .line, bars: [10.0, 20.1], scale: 100, tint: .monochrome)
+    let g3 = StatusContent.Graph(metric: .systemDraw, style: .line, bars: [10.0, 25.0], scale: 100, tint: .monochrome)
+    expect(g1.visuallyEquals(g2) && !g1.visuallyEquals(g3), "Graph visual equality ignores sub-pixel jitter and catches visible changes")
 }
 func warningTests() {
     expect(StatusWarning.cpuUsagePercent == 90 && !StatusWarning.cpuUsageIsHigh(89.99) && StatusWarning.cpuUsageIsHigh(90)
@@ -319,6 +453,12 @@ func warningTests() {
     expect(StatusWarning.cpuTemperatureCelsius == 85 && StatusWarning.batteryDrainWatts == 40, "Warning thresholds")
     expect(!StatusWarning.cpuIsHot(84.4) && StatusWarning.cpuIsHot(84.6) && StatusWarning.cpuIsHot(85) && !StatusWarning.cpuIsHot(nil),
            "CPU warning agrees with the whole degrees shown")
+    expect(StatusWarning.cpuIsHot(84.5) && formatCPUTemperature(84.5) == "85 °C"
+           && formatCPUTemperature(84.5, compact: true) == "85°",
+           "A half degree at the warning threshold rounds up in both readouts")
+    expect(PowerFlow.discharge(0.5).compactValue == "−1W"
+           && DashboardView.stateLabel("Plugged in, charging", batteryFlowWatts: 0.5).string.contains("+1 W"),
+           "The smallest active battery flow never displays as signed zero")
     expect(StatusWarning.batteryDrainIsHigh(.discharge(40)) && !StatusWarning.batteryDrainIsHigh(.discharge(39.4))
            && !StatusWarning.batteryDrainIsHigh(.adapter(90)) && !StatusWarning.batteryDrainIsHigh(.idle),
            "Battery warning only for heavy discharge")
@@ -332,9 +472,12 @@ func shortFormatTests() {
 }
 
 final class TestActions: NSObject, WattBarActions {
-    func toggleCompactMenuBar() {}; func toggleNetworkSpeeds() {}; func toggleActiveApps() {}
+    func setMenuBarLayout(_ sender: NSMenuItem) {}; func toggleNetworkSpeeds() {}; func toggleActiveApps() {}
     func refresh() {}; func setRefreshInterval(_ sender: NSMenuItem) {}; func toggleMenuBarLabel() {}
-    func toggleChargingRate() {}; func setGraphMetric(_ sender: NSMenuItem) {}; func setGraphStyle(_ sender: NSMenuItem) {}
+    var selectedMetrics: [GraphMetric] = []
+    func toggleChargingRate() {}; func setGraphMetric(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let metric = GraphMetric(rawValue: raw) { selectedMetrics.append(metric) }
+    }; func setGraphStyle(_ sender: NSMenuItem) {}
     func toggleOpenAtLogin() {}
     func toggleEnergyUsage() {}; func editTariffs() {}; func resetEnergyUsage() {}; func quit() {}
 }
@@ -344,8 +487,21 @@ final class LoadingMenuDelegate: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) { isTracking = true; onOpen?() }
     func menuDidClose(_ menu: NSMenu) { isTracking = false }
 }
+final class StatusClickMenuDelegate: NSObject, NSMenuDelegate {
+    let app: AppDelegate
+    var opens = 0
+    init(app: AppDelegate) { self.app = app }
+    func menuNeedsUpdate(_ menu: NSMenu) { app.menuNeedsUpdate(menu) }
+    func menuWillOpen(_ menu: NSMenu) {
+        opens += 1; app.menuWillOpen(menu)
+        let timeout = Timer(timeInterval: 0.05, repeats: false) { _ in menu.cancelTracking() }
+        RunLoop.main.add(timeout, forMode: .common)
+    }
+    func menuDidClose(_ menu: NSMenu) { app.menuDidClose(menu) }
+}
 final class Backdrop: NSView {
-    override func draw(_ dirtyRect: NSRect) { NSColor.windowBackgroundColor.setFill(); bounds.fill() }
+    var highlighted = false
+    override func draw(_ dirtyRect: NSRect) { (highlighted ? NSColor.selectedContentBackgroundColor : .windowBackgroundColor).setFill(); bounds.fill() }
 }
 func descendants(_ view: NSView) -> [NSView] { view.subviews + view.subviews.flatMap(descendants) }
 
@@ -358,7 +514,8 @@ func interfaceTests() {
     let menu = NSMenu(title: "WattBar")
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     defer { NSStatusBar.system.removeStatusItem(item) }
-    let display = StatusDisplayController(statusItem: item, settings: settings)
+    var availableWidth = CGFloat.infinity
+    let display = StatusDisplayController(statusItem: item, settings: settings, availableWidth: { availableWidth })
     let network = NetworkSpeedReading(downloadBytesPerSecond: 500, uploadBytesPerSecond: 100,
         totalDownloadedBytes: 1000, totalUploadedBytes: 200)
     let sample = reading(20)
@@ -386,11 +543,12 @@ func interfaceTests() {
         }
     }
     // Renders a freshly made view in both appearances, on a window-coloured backdrop.
-    func capture(_ name: String, _ make: () -> NSView) {
+    func capture(_ name: String, highlighted: Bool = false, _ make: () -> NSView) {
         guard let directory = ProcessInfo.processInfo.environment["WATTBAR_TEST_OUTPUT"] else { return }
         for (suffix, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
             let view = make()
             let backdrop = Backdrop(frame: view.bounds)
+            backdrop.highlighted = highlighted
             backdrop.appearance = NSAppearance(named: appearance)
             backdrop.addSubview(view)
             backdrop.layoutSubtreeIfNeeded()
@@ -403,9 +561,31 @@ func interfaceTests() {
     func captureStatus(_ name: String) {
         let content = display.contentView.content
         let size = NSSize(width: item.length, height: NSStatusBar.system.thickness)
-        capture(name) {
+        if content.compactTile != nil {
+            // Exercise the actual status button bitmap, including transparent
+            // arrow cutouts, independently of the test display's backing scale.
+            for (suffix, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                for scale: CGFloat in [1, 2] {
+                    let image = display.contentView.renderImage(size: size, scale: scale, appearance: NSAppearance(named: appearance)!)
+                    let bitmap = NSBitmapImageRep(cgImage: image.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
+                    expect(bitmap.pixelsWide == Int(size.width * scale)
+                           && (0..<bitmap.pixelsHigh).allSatisfy { y in
+                               bitmap.colorAt(x: 0, y: y)!.alphaComponent < 0.1
+                               && bitmap.colorAt(x: bitmap.pixelsWide - 1, y: y)!.alphaComponent < 0.1
+                           }, "\(name) fits its bitmap with clear edges at \(scale)×")
+                    if let directory = ProcessInfo.processInfo.environment["WATTBAR_TEST_OUTPUT"] {
+                        let file = name + "-" + suffix + (scale == 1 ? "" : "@2x") + ".png"
+                        let data = bitmap.representation(using: .png, properties: [:])!
+                        try! data.write(to: URL(fileURLWithPath: directory).appendingPathComponent(file))
+                    }
+                }
+            }
+            return
+        }
+        capture(name, highlighted: display.contentView.isHighlighted) {
             let view = StatusContentView(frame: NSRect(origin: .zero, size: size))
-            view.content = content
+            view.setContent(content)
+            view.isHighlighted = display.contentView.isHighlighted
             return view
         }
     }
@@ -439,11 +619,15 @@ func interfaceTests() {
                 expect(details.items.contains { $0.attributedTitle?.string == "CPU usage\t38 %" }
                        && details.items.contains { $0.attributedTitle?.string == "Memory pressure\t44 % (Normal)" }, "Reading Details includes usage and pressure")
                 let stops = Set(details.items.compactMap { ($0.attributedTitle?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.tabStops.first?.location })
-                expect(details.items.count == 7 && stops.count == 1 && details.items.contains { $0.title.hasPrefix("Computer uptime") },
-                       "Reading details, including uptime, line up on one tab stop")
+                expect(details.items.count == 9 && stops.count == 1
+                       && details.items.contains { $0.title.hasPrefix("Computer uptime") }
+                       && details.items.contains { $0.title.hasPrefix("Battery flow") },
+                       "Reading details, including uptime and battery flow, line up on one tab stop")
                 let displayMenu = menu.items.first { $0.title == "Menu Bar Display" }!.submenu!
                 let toggles = Dictionary(uniqueKeysWithValues: displayMenu.items.filter { $0.action != nil && $0.submenu == nil }.map { ($0.title, $0.state) })
-                expect(toggles == ["Show Icon Only": compact ? .on : .off, "WattBar Label": .off,
+                expect(toggles == ["Full": compact ? .off : .on, "Flow Tile · 52 pt": .off,
+                                   "Dial · 24 pt": compact ? .on : .off, "Slim · 36 pt": .off,
+                                   "Numbers Only · 26 pt": .off, "WattBar Label": .off,
                                    "Adapter / Battery Power": chargingVisible ? .on : .off,
                                    "Network Speeds": networkVisible ? .on : .off],
                        "Menu-bar options live together with fixed titles; checkmarks alone show state")
@@ -457,14 +641,20 @@ func interfaceTests() {
                 validateActions(menu)
                 display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000, graph: graph)
                 expect(item.length > 0 && item.length < 600, "Status item must have a bounded width")
-                expect((item.button?.image != nil) == compact && (display.displayedText == nil) == compact,
-                       "Compact mode must show an icon; full mode must show readings")
+                expect((display.contentView.content.compactTile != nil) == compact && (display.displayedText == nil) == compact,
+                       "Compact mode shows live readings without full columns")
+                if compact {
+                    expect(item.length == 24 && display.contentView.content.compactTile?.style == .dial
+                           && display.contentView.content.compactTile?.flow == .charging(20),
+                           "An unset compact style selects the dial with charging flow")
+                    expect(item.button?.image?.size.width == item.length, "Dial fits its status item")
+                }
                 if !compact {
                     let text = display.displayedText!
                     let rows = text.split(separator: "\n", omittingEmptySubsequences: false)
                     expect(rows.count == 2 && rows[0].hasPrefix("SYS 20W") && rows[1].hasPrefix("CPU 55°"), "SYS over CPU leads the two-row readout")
                     expect(!text.contains("FAN") && !text.contains("│"), "No fan field and no divider characters in the menu bar")
-                    expect(text.contains("IN 65W") == chargingVisible && text.contains("GPU 3W") && text.contains("↓ 500B") == networkVisible,
+                    expect(text.contains("CHG +20W") == chargingVisible && text.contains("GPU 3W") && text.contains("↓ 500B") == networkVisible,
                            "Optional columns follow their settings")
                     let content = display.contentView.content
                     let layout = StatusContentView.layout(content)
@@ -472,7 +662,7 @@ func interfaceTests() {
                     expect(zip(layout.columns, layout.columns.dropFirst()).allSatisfy { $0.x + $0.width + StatusContentView.columnGap <= $1.x + 0.01 }
                            && layout.columns.allSatisfy { $0.valueX >= $0.x && $0.valueX <= $0.x + $0.width },
                            "Columns are separated by spacing and keep their values inside them")
-                    expect(item.length == ceil(layout.width) + 12 && !content.hasWarning && content.graph?.warning == false,
+                    expect(item.length == ceil(layout.width) + StatusContentView.horizontalPadding && !content.hasWarning && content.graph?.warning == false,
                            "Width comes from the layout; normal readings show no warning")
                     expect(content.columns[0].top.emphasis == .primary && content.columns[0].bottom?.emphasis == .primary
                            && content.columns.dropFirst().allSatisfy { $0.top.emphasis == .secondary }, "SYS and CPU are the primary column")
@@ -481,6 +671,90 @@ func interfaceTests() {
             }
         }
     }
+    func compactSample(watts: Double?, flow: Double?, temperature: Double?, pressure: MemoryPressureLevel? = nil) {
+        let power = PowerReading(systemWatts: watts, adapterInputWatts: nil, powerState: "Test", batteryFlowWatts: flow,
+                                 source: "Test", details: "", updatedAt: testDate, sampleUptime: 0)
+        display.update(reading: power, gpuWatts: nil, cpuTemperature: temperature, fanRPM: nil, network: nil, uptime: 0,
+                       memoryPressure: pressure.map { MemoryPressureReading(percentage: 80, level: $0) })
+    }
+    let layoutActions = AppDelegate(settings: settings)
+    for style in CompactStyle.allCases {
+        StatusMenuBuilder(settings: settings, snapshot: snapshot, actions: layoutActions).populate(menu)
+        let layouts = menu.items.first { $0.title == "Menu Bar Display" }!.submenu!
+        let index = layouts.items.firstIndex { $0.representedObject as? String == style.rawValue }!
+        layouts.performActionForItem(at: index)
+        expect(settings.compactMenuBar && AppSettings(defaults: defaults).compactStyle == style,
+               "Choosing a compact layout activates it and saves the selection")
+        let name = "status-\(style.rawValue)"
+        display.update(reading: nil, gpuWatts: nil, cpuTemperature: nil, fanRPM: nil, network: nil, uptime: 0)
+        expect(item.length == style.width, "Startup reserves the selected width")
+        compactSample(watts: 42, flow: 19, temperature: 52)
+        captureStatus(name + "-charging")
+        expect(item.button?.toolTip == (style == .dial ? "System 42.0 W · CPU 52 °C · 19.0 W into battery" : nil),
+               "Only the dial shows system draw, temperature and the exact battery rate on hover")
+        let original = item.button!.image
+        compactSample(watts: 42, flow: 15, temperature: 52)
+        expect((original === item.button!.image) == (style != .flowTile)
+               && item.button!.accessibilityLabel()!.contains("15.0 W into battery"),
+               "Only visible rate changes repaint, while battery details stay accessible")
+        let chargingImage = item.button!.image
+        compactSample(watts: 42, flow: -12, temperature: 52)
+        expect((chargingImage === item.button!.image) == (style == .numbersOnly), "Flow direction redraws only visible indicators")
+        captureStatus(name + "-draining")
+        let drainingImage = item.button!.image
+        compactSample(watts: 42, flow: -40, temperature: 52)
+        expect((drainingImage === item.button!.image) == (style == .numbersOnly), "High drain changes the visible indicator")
+        compactSample(watts: 45, flow: -45, temperature: 88)
+        captureStatus(name + "-hot")
+        expect(display.contentView.content.compactTile?.alert == .critical, "Compact layouts retain hot CPU alerts")
+        if style == .dial {
+            expect(item.button?.toolTip?.contains("CPU 88 °C (hot) · 45.0 W from battery") == true,
+                   "Hover identifies a hot CPU and the direction of battery flow")
+            let hotImage = item.button?.image
+            compactSample(watts: 45, flow: -45, temperature: 88, pressure: .critical)
+            expect(item.button?.image === hotImage && item.button?.toolTip?.contains("Memory pressure 80 % (Critical)") == true,
+                   "A second alert updates the hover text even when the red dot is unchanged")
+        }
+        compactSample(watts: 112, flow: 105, temperature: 64, pressure: .warning)
+        captureStatus(name + "-warning")
+        expect((item.button?.toolTip?.contains("Memory pressure 80 % (Warning)") == true) == (style == .dial),
+               "The dial explains a memory warning on hover")
+        expect(item.length == style.width && display.contentView.content.compactTile?.alert == .warning,
+               "Three-digit power and a memory warning never widen the item")
+        compactSample(watts: 999, flow: -123, temperature: 105)
+        captureStatus(name + "-peak")
+        compactSample(watts: 100_000, flow: nil, temperature: 38)
+        expect(display.contentView.content.compactTile?.systemWatts == "100kW", "Large external readings use kilowatts")
+        captureStatus(name + "-external")
+        compactSample(watts: 8, flow: 0, temperature: 38)
+        captureStatus(name + "-idle")
+        if style == .dial {
+            expect(item.button?.toolTip == "System 8.0 W · CPU 38 °C", "Idle readings clear earlier alerts and battery flow")
+        }
+        compactSample(watts: 21, flow: 0, temperature: 72)
+        captureStatus(name + "-plugged")
+        if style == .dial {
+            let original = item.button!.image
+            compactSample(watts: 21, flow: 0, temperature: 80)
+            expect(item.button!.image !== original && item.button!.toolTip?.contains("80 °C") == true,
+                   "Temperature alone refreshes both the dial and the exact reading")
+        }
+        compactSample(watts: nil, flow: nil, temperature: nil)
+        captureStatus(name + "-missing")
+        expect(item.button!.image?.size.width == style.width && display.contentView.content.compactTile?.systemWatts == "--W",
+               "Unavailable readings retain the selected width")
+        display.isMenuTracking = true
+        settings.compactStyle = style == .slim ? .numbersOnly : .slim
+        compactSample(watts: 42, flow: 19, temperature: 52)
+        captureStatus(name + "-highlighted")
+        expect(item.length == style.width && display.contentView.content.compactTile?.systemWatts == "42W",
+               "The open menu keeps its anchor while values update")
+        display.isMenuTracking = false
+        compactSample(watts: 42, flow: 19, temperature: 52)
+        expect(item.length == settings.compactStyle.width && item.button!.image?.size.width == item.length,
+               "A pending compact style takes effect when the panel closes")
+    }
+    settings.compactStyle = .slim
     settings.compactMenuBar = false
     settings.showNetworkSpeeds = true
     settings.showChargingRate = true
@@ -497,7 +771,7 @@ func interfaceTests() {
     expect(item.length == steadyLength && display.contentView.content.graph?.bars.count == 11, "Line and bars take the same width")
     settings.graphStyle = .line
     let draining = PowerReading(systemWatts: 61, adapterInputWatts: nil, powerState: "On battery", batteryFlowWatts: -61,
-        source: "Test telemetry", details: "Battery 50%", updatedAt: testDate)
+        source: "Test telemetry", details: "Battery 50%", updatedAt: testDate, sampleUptime: 0)
     display.update(reading: draining, gpuWatts: 12, cpuTemperature: 91, fanRPM: 0, network: busyNetwork, uptime: 90_000, graph: graph)
     var content = display.contentView.content
     expect(item.length == steadyLength && content.text.contains("BAT −61W"), "Battery drain and a stopped fan do not resize the item")
@@ -563,7 +837,7 @@ func interfaceTests() {
     settings.graphMetric = .batteryFlow
     settings.graphStyle = .line
     let desktop = PowerReading(systemWatts: 30, adapterInputWatts: nil, powerState: PowerReading.desktopState,
-        batteryFlowWatts: nil, source: "Test", details: "", updatedAt: testDate)
+        batteryFlowWatts: nil, source: "Test", details: "", updatedAt: testDate, sampleUptime: 0)
     display.update(reading: desktop, gpuWatts: 3, cpuTemperature: 55, fanRPM: nil, network: network, uptime: 90_000, graph: graph)
     expect(display.contentView.content.graph?.metric == .systemDraw, "Without a battery the graph falls back to system draw")
     let desktopSnapshot = MenuSnapshot(reading: desktop, gpuWatts: 3, cpuTemperature: 55, fanRPM: nil, network: nil,
@@ -573,7 +847,7 @@ func interfaceTests() {
     expect(!desktopGraph.items.contains { $0.title == "Battery Charge/Drain" } && desktopGraph.items.first { $0.state == .on }?.title == "System Draw",
            "Battery Charge/Drain is hidden without a battery")
     expect(!descendants(menu.items[0].view!).contains { ($0 as? TileView)?.accessibilityLabel()?.hasPrefix("Fan") == true }
-           && descendants(menu.items[0].view!).filter { $0 is TileView }.count == 4, "Fanless Macs show four tiles without a fan")
+           && descendants(menu.items[0].view!).filter { $0 is TileView }.count == 3, "Fanless Macs show three tiles without a fan")
     settings.graphMetric = .off
     display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000, graph: graph)
     expect(display.contentView.content.graph == nil && item.length < steadyLength,
@@ -603,7 +877,7 @@ func interfaceTests() {
     expect(zip(originalRows, appMenu.items).allSatisfy { $0 === $1 }, "Keep menu item identity stable while loading")
     if CommandLine.arguments.contains("--menu-tracking") {
         let ready = DispatchSemaphore(value: 0)
-        let loader = ActiveAppLoader {
+        let loader = ActiveAppLoader { _ in
             _ = ready.wait(timeout: .now() + 2)
             return [ActiveApp(name: "Loaded during menu tracking", cpu: 1, memoryMB: 100)]
         }
@@ -630,6 +904,246 @@ func interfaceTests() {
         expect(finished && updatedWhileTracking, "Async results must arrive while AppKit tracks a menu opened from the main queue")
         menu.delegate = nil
     }
+    // Retain exactly the panel object used by AppDelegate while tracking.
+    settings.graphMetric = .systemDraw
+    let live = StatusMenuBuilder(settings: settings, snapshot: snapshot, actions: actions).populate(menu)
+    let originalItems = menu.items
+    let originalViews = menu.items.compactMap(\.view)
+    let heights = originalViews.map { $0.frame.height }
+    let oldLabel = live.dashboard.accessibilityLabel()
+    let changedSnapshot = MenuSnapshot(reading: PowerReading(systemWatts: 71, adapterInputWatts: 96,
+        powerState: "Charging", batteryFlowWatts: 25, source: "Test", details: "Live",
+        updatedAt: testDate.addingTimeInterval(30), sampleUptime: 30),
+        gpuWatts: 9, cpuTemperature: 89, fanRPM: nil, network: busyNetwork,
+        activeApps: [ActiveApp(name: "Live App", cpu: 40, memoryMB: 300)],
+        energy: EnergyAccumulator(wattHours: 90, activeSeconds: 300), uptime: 90_030,
+        temperatureHistory: history, cpuUsage: 79, memoryPressure: MemoryPressureReading(percentage: 72, level: .warning))
+    live.update(changedSnapshot)
+    expect(live.dashboard.powerDial.dial == PowerDial(watts: 71, temperature: 89)
+           && live.dashboard.temperature.stringValue == "89 °C", "The open dial tracks power and temperature together")
+    expect(zip(originalItems, menu.items).allSatisfy { $0 === $1 }
+           && zip(originalViews, menu.items.compactMap(\.view)).allSatisfy { $0 === $1 }
+           && originalViews.map { $0.frame.height } == heights, "Live samples keep every item, view and height")
+    expect(live.dashboard.accessibilityLabel() != oldLabel && live.dashboard.accessibilityLabel()!.contains("71 W")
+           && live.dashboard.accessibilityLabel()!.contains("89 °C") && live.network.accessibilityLabel()!.contains("123.0 MB/s")
+           && menu.items.contains { $0.title.hasPrefix("Live App,") }
+           && menu.items.first { $0.title == "Energy & Cost" }!.view!.accessibilityLabel()!.contains(formatShortEnergy(90)),
+           "Live samples update power, sensors, chart, network, energy and apps")
+    let liveDetails = menu.items.first { $0.title == "Reading Details" }!.submenu!
+    expect(liveDetails.items.contains { $0.attributedTitle?.string == "Details\tLive" }
+           && liveDetails.items.contains { $0.attributedTitle?.string == "CPU usage\t79 %" },
+           "Live samples also keep Reading Details submenu current")
+    let targets: [(GraphActionView, GraphMetric)] = [(live.dashboard.cpu, .cpuUsage), (live.dashboard.cpu, .cpuTemperature),
+        (live.dashboard.memory, .memoryPressure), (live.dashboard.gpu, .gpuDraw), (live.network, .networkDownload),
+        (live.dashboard.heroBlock, .systemDraw), (live.dashboard.flowBlock, .batteryFlow),
+        (live.dashboard.temperatureBlock, .cpuTemperature)]
+    for (view, metric) in targets {
+        expect(view.accessibilityRole() == .button && view.accessibilityPerformPress(), "Selectable readings expose accessible button actions")
+        let selectedView = metric == .cpuTemperature ? live.dashboard.temperatureBlock : view
+        expect(settings.graphMetric == metric && selectedView.graphSelected && selectedView.isAccessibilitySelected(),
+               "The selected reading follows the metric, including both CPU choices")
+        let graphMenu = menu.items.first { $0.title == "Menu Bar Display" }!.submenu!.items.first { $0.title == "Graph" }!.submenu!
+        expect(graphMenu.items.filter { $0.action == #selector(WattBarActions.setGraphMetric(_:)) && $0.state == .on }.map(\.title) == [metric.title], "Panel selection synchronizes Graph checkmarks")
+    }
+    settings.graphMetric = .cpuTemperature; live.syncSelection()
+    expect(live.dashboard.cpu.accessibilityPerformPress() && settings.graphMetric == .cpuUsage, "CPU temperature toggles back to usage")
+    expect(live.dashboard.cpu.graphSelected && !live.dashboard.temperatureBlock.graphSelected, "CPU tile indicator follows a click without waiting for a reading")
+    settings.graphMetric = .cpuTemperature; live.syncSelection()
+    expect(live.dashboard.temperatureBlock.graphSelected && !live.dashboard.cpu.graphSelected && !live.network.graphSelected, "Submenu changes synchronize panel selection")
+    live.update(desktopSnapshot)
+    expect(live.dashboard.flowBlock.onPress == nil && !live.dashboard.flowBlock.accessibilityPerformPress(), "Battery-less power flow is not clickable")
+    expect(descendants(live.dashboard).compactMap { $0 as? TileView }.count == 4, "Fan presence waits until next open")
+    let symbolMetadata = (try? Data(contentsOf: URL(fileURLWithPath: "/System/Library/CoreServices/CoreGlyphs.bundle/Contents/Resources/name_availability.plist")))
+        .flatMap { try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil) } as? [String: Any]
+    for metric in GraphMetric.allCases {
+        if metric != .off, let symbols = symbolMetadata?["symbols"] as? [String: String],
+           let releases = symbolMetadata?["year_to_release"] as? [String: [String: String]],
+           let year = symbols[metric.symbolName], let minimum = releases[year]?["macOS"] {
+            expect(minimum.compare("13.0", options: .numeric) != .orderedDescending, "Metric glyph is available on macOS 13")
+        }
+        expect((StatusContentView.glyph(for: metric) != nil) == (metric != .off), "Every enabled metric has a glyph; Off has none")
+        if metric != .off { expect(NSImage(systemSymbolName: metric.symbolName, accessibilityDescription: nil) != nil, "Metric symbol exists on this macOS") }
+        settings.graphMetric = metric
+        settings.graphStyle = .line
+        display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000, graph: graph)
+        let slot = StatusContentView.graphWidth + StatusContentView.glyphWidth + StatusContentView.glyphGap + StatusContentView.graphGap
+        expect(item.length == steadyLength - (metric == .off ? slot : 0), "Glyph width is constant and Off returns the entire graph slot")
+        captureStatus("status-glyph-\(metric.rawValue)")
+    }
+    settings.graphMetric = .systemDraw
+    display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000, graph: graph)
+    let trackingLength = item.length
+    display.isMenuTracking = true
+    captureStatus("status-glyph-highlighted")
+    settings.graphMetric = .cpuTemperature
+    display.update(reading: draining, gpuWatts: 12, cpuTemperature: 91, fanRPM: 0, network: network, uptime: 90_000, graph: graph)
+    expect(item.length == trackingLength && display.displayedText!.contains("BAT −61W")
+           && display.contentView.content.graph?.metric == .cpuTemperature, "Status values and graph redraw during tracking at fixed width")
+    captureStatus("status-glyph-highlighted-warning")
+    for change in 0..<4 {
+        switch change {
+        case 0: settings.graphMetric = .off
+        case 1: settings.showNetworkSpeeds = false
+        case 2: settings.showMenuBarLabel = true
+        default: settings.compactMenuBar = true
+        }
+        display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000, graph: graph)
+        expect(item.length == trackingLength && display.displayedText!.contains("SYS 20W"), "Pending width changes keep the old layout live until close")
+    }
+    display.isMenuTracking = false
+    display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000, graph: graph)
+    expect(item.length == CompactStyle.slim.width, "Pending presentation applies after tracking")
+    settings.showMenuBarLabel = false
+    settings.compactMenuBar = false
+    settings.graphMetric = .systemDraw
+
+    if CommandLine.arguments.contains("--menu-tracking") {
+        let originalPointer = NSEvent.mouseLocation
+        defer { CGWarpMouseCursorPosition(CGPoint(x: originalPointer.x, y: NSScreen.screens[0].frame.maxY - originalPointer.y)) }
+        let panel = StatusMenuBuilder(settings: settings, snapshot: snapshot, actions: actions).populate(menu)
+        let delegate = LoadingMenuDelegate()
+        menu.delegate = delegate
+        display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000, graph: graph)
+        let realTrackingLength = item.length
+        var stage = 0, finished = false
+        var clickTimer: Timer?
+        let startCount = actions.selectedMetrics.count
+        let trackedItems = menu.items
+        let trackedHeights = menu.items.compactMap { $0.view?.frame.height }
+        delegate.onOpen = {
+            panel.startTracking()
+            clickTimer = Timer(timeInterval: 0.08, repeats: true) { _ in
+                guard delegate.isTracking else { return }
+                let controls = [panel.dashboard.cpu, panel.dashboard.cpu, panel.dashboard.memory, panel.dashboard.gpu,
+                                panel.network, panel.dashboard.heroBlock, panel.dashboard.flowBlock, panel.dashboard.temperatureBlock]
+                if stage == 0 {
+                    panel.update(changedSnapshot)
+                    display.isMenuTracking = true
+                    display.update(reading: draining, gpuWatts: 12, cpuTemperature: 91, fanRPM: 0, network: network, uptime: 90_000, graph: graph)
+                    expect(zip(trackedItems, menu.items).allSatisfy { $0 === $1 } && trackedHeights == menu.items.compactMap { $0.view?.frame.height }, "Real tracking keeps item identity and heights")
+                    expect(panel.dashboard.accessibilityLabel()!.contains("71 W") && item.length == realTrackingLength, "Real tracking receives fresh readings without anchor resize")
+                    stage += 1; return
+                }
+                let index = (stage - 1) / 4, phase = (stage - 1) % 4
+                if index >= controls.count { menu.cancelTracking(); return }
+                let control = controls[index]
+                if phase == 3 {
+                    expect(control.hovered, "Pointer hover highlights controls during real menu tracking")
+                    expect(actions.selectedMetrics.count == startCount + index + 1 && settings.graphMetric == targets[index].1,
+                           "Real menu mouseUp selects once and leaves tracking active")
+                } else {
+                    if phase == 2 { expect(actions.selectedMetrics.count == startCount + index, "Real menu mouseDown does not fire an action") }
+                    let point = control.convert(NSPoint(x: control.bounds.midX, y: control.bounds.midY), to: nil)
+                    let event = NSEvent.mouseEvent(with: phase == 0 ? .mouseMoved : phase == 1 ? .leftMouseDown : .leftMouseUp, location: point,
+                        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: control.window!.windowNumber,
+                        context: nil, eventNumber: stage, clickCount: 1, pressure: 1)!
+                    if phase == 0 {
+                        let screen = control.window!.convertPoint(toScreen: point)
+                        let position = CGPoint(x: screen.x, y: NSScreen.screens[0].frame.maxY - screen.y)
+                        CGWarpMouseCursorPosition(position)
+                    } else { NSApp.postEvent(event, atStart: false) }
+                }
+                stage += 1
+            }
+            RunLoop.main.add(clickTimer!, forMode: .common)
+        }
+        let timeout = Timer(timeInterval: 4, repeats: false) { _ in menu.cancelTracking() }
+        RunLoop.main.add(timeout, forMode: .common)
+        DispatchQueue.main.async { menu.popUp(positioning: nil, at: NSPoint(x: 300, y: 700), in: nil); finished = true }
+        let deadline = Date().addingTimeInterval(5)
+        while !finished && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        clickTimer?.invalidate(); timeout.invalidate(); menu.delegate = nil; display.isMenuTracking = false
+        expect(finished && stage == targets.count * 4 + 1, "All real view clicks keep the menu open")
+        print("Menu tracking: 8 posted mouseDown/mouseUp clicks selected once; live values and fixed geometry verified")
+        let clickSettings = AppSettings(defaults: InMemoryDefaults())
+        let app = AppDelegate(settings: clickSettings)
+        let clickMenu = NSMenu(title: "Status click test")
+        let clickDelegate = StatusClickMenuDelegate(app: app)
+        app.configureStatusMenu(item: item, menu: clickMenu)
+        clickMenu.delegate = clickDelegate
+        app.menuNeedsUpdate(clickMenu)
+        let layouts = clickMenu.items.first { $0.title == "Menu Bar Display" }!.submenu!
+        layouts.performActionForItem(at: layouts.indexOfItem(withTitle: "Numbers Only · 26 pt"))
+        layouts.performActionForItem(at: layouts.indexOfItem(withTitle: "Full"))
+        expect(!clickSettings.compactMenuBar && clickSettings.compactStyle == .numbersOnly,
+               "Full expands the bar without losing the compact selection")
+        func leftClick(_ flags: NSEvent.ModifierFlags = [], until done: () -> Bool) {
+            let button = item.button!
+            let location = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                NSApp.postEvent(NSEvent.mouseEvent(with: type, location: location, modifierFlags: flags,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: button.window!.windowNumber,
+                    context: nil, eventNumber: 99, clickCount: 1, pressure: 1)!, atStart: false)
+            }
+            let deadline = Date().addingTimeInterval(1)
+            while !done() && Date() < deadline {
+                if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true) { NSApp.sendEvent(event) }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        leftClick { clickSettings.compactMenuBar }
+        expect(clickSettings.compactMenuBar && clickSettings.compactStyle == .numbersOnly && clickDelegate.opens == 0,
+               "Plain click restores the last compact layout")
+        leftClick { !clickSettings.compactMenuBar }
+        expect(!clickSettings.compactMenuBar && app.readingsPanel == nil && clickDelegate.opens == 0,
+               "Plain click expands inline without opening a window or menu")
+        leftClick { clickSettings.compactMenuBar }
+        expect(clickSettings.compactMenuBar && app.readingsPanel == nil && clickDelegate.opens == 0,
+               "A second plain click collapses inline")
+        settings.compactMenuBar = true
+        settings.compactStyle = .dial
+        display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000)
+        let width = item.length
+        availableWidth = 135
+        func switchLayout(_ compact: Bool) {
+            display.transitionLayout {
+                settings.compactMenuBar = compact
+                display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: network, uptime: 90_000)
+            }
+        }
+        switchLayout(false)
+        expect(item.length > width && item.length <= availableWidth && display.displayedText?.contains("SYS") == true,
+               "Inline readings fit beside the camera and keep system power")
+        switchLayout(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+        expect(item.length == width && item.button?.image?.size.width == width && display.displayedText == nil,
+               "Rapid reversal leaves the dial in place")
+        availableWidth = .infinity
+        leftClick(.option) { app.readingsPanel != nil }
+        guard let quick = app.readingsPanel else { fatalError("No readings panel after click") }
+        expect(quick.isVisible && item.length == width && clickSettings.compactMenuBar && clickDelegate.opens == 0,
+               "Option-click opens readings without shifting the bar")
+        let initialFrame = quick.frame
+        quick.readings.update(changedSnapshot)
+        expect(quick.frame == initialFrame && quick.readings.dashboard.powerDial.dial.watts == 71,
+               "Live readings update without moving the panel")
+        leftClick(.option) { app.readingsPanel == nil }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        expect(!quick.isVisible && item.length == width && clickSettings.compactMenuBar,
+               "A second click dismisses the panel without resizing the dial")
+        leftClick(.option) { app.readingsPanel != nil }
+        app.readingsPanel?.cancelOperation(nil)
+        expect(app.readingsPanel == nil, "Escape dismisses readings")
+        settings.compactMenuBar = false
+        for (index, pair) in [(NSEvent.EventType.rightMouseDown, NSEvent.ModifierFlags()), (.leftMouseDown, .control)].enumerated() {
+            let button = item.button!
+            let location = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            let up: NSEvent.EventType = pair.0 == .rightMouseDown ? .rightMouseUp : .leftMouseUp
+            for type in [pair.0, up] {
+                NSApp.postEvent(NSEvent.mouseEvent(with: type, location: location, modifierFlags: pair.1,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: button.window!.windowNumber,
+                    context: nil, eventNumber: index + 100, clickCount: 1, pressure: 1)!, atStart: false)
+            }
+            let deadline = Date().addingTimeInterval(2)
+            while clickDelegate.opens <= index && Date() < deadline {
+                if let event = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true) { NSApp.sendEvent(event) }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            expect(clickDelegate.opens == index + 1 && item.menu == nil, "Right and Control-click each open and close the panel")
+        }
+        clickMenu.delegate = nil
+        print("Status clicks: left-click switched inline layouts, Option-click toggled the panel; right and Control-click each opened the native menu")
+    }
     settings.compactMenuBar = false
     settings.showNetworkSpeeds = false
     let changedNetwork = NetworkSpeedReading(downloadBytesPerSecond: 900, uploadBytesPerSecond: 800,
@@ -639,9 +1153,10 @@ func interfaceTests() {
     let previousLabel = item.button!.accessibilityLabel()
     display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: changedNetwork, uptime: 90_000)
     expect(item.button!.accessibilityLabel() != previousLabel, "Accessibility label must update even for readings hidden from the bar")
+    settings.compactStyle = .slim
     settings.compactMenuBar = true
     display.update(reading: sample, gpuWatts: 3, cpuTemperature: 55, fanRPM: 2500, network: changedNetwork, uptime: 90_000)
-    expect(item.button!.toolTip == nil, "Icon-only mode has no tooltip either")
+    expect(item.button!.toolTip == nil, "Slim mode keeps the readings visible without a tooltip")
 
     let busyApps = [ActiveApp(name: "Xcode", cpu: 138, memoryMB: 2_150), ActiveApp(name: "Safari", cpu: 38, memoryMB: 540),
                     ActiveApp(name: "A very long application name that must truncate", cpu: 7.5, memoryMB: 96),
@@ -650,14 +1165,38 @@ func interfaceTests() {
         network: NetworkSpeedReading(downloadBytesPerSecond: 2_400_000, uploadBytesPerSecond: 310_000,
                                      totalDownloadedBytes: 4_200_000_000, totalUploadedBytes: 612_000_000),
         activeApps: busyApps, energy: EnergyAccumulator(wattHours: 1_240, activeSeconds: 22_320), uptime: 90_000,
-        temperatureHistory: history)
+        temperatureHistory: history, cpuUsage: 38, memoryPressure: MemoryPressureReading(percentage: 44, level: .normal))
     settings.showActiveApps = true
     StatusMenuBuilder(settings: settings, snapshot: fullSnapshot, actions: actions).populate(menu)
     expect(menu.items.contains { $0.title == "Energy & Cost" && $0.view?.accessibilityLabel() == "Energy: 1.24 kWh · R 4.34 · £0.32. Tracked for: 6h 12m" },
            "Energy row shows the short total, both costs and tracked time")
-    expect(menu.items.contains { $0.title == "Network" && $0.view?.accessibilityLabel() == "Network: ↓ 2.4 MB/s  ↑ 310 KB/s. Since launch: ↓ \(formatByteCount(4_200_000_000))  ↑ 612 MB" },
+    expect(menu.items.contains { $0.title == "Network" && $0.view?.accessibilityLabel() == "Graph Network download in the menu bar. Network: ↓ 2.4 MB/s  ↑ 310 KB/s. Since launch: ↓ \(formatByteCount(4_200_000_000))  ↑ 612 MB" },
            "Network row shows speeds and session totals")
     capture("menu-dashboard") { DashboardView(snapshot: fullSnapshot, updated: "10:42:07", now: end) }
+    for metric in GraphMetric.allCases where metric != .off {
+        capture("menu-selected-\(metric.rawValue)") {
+            let dashboard = DashboardView(snapshot: fullSnapshot, updated: "10:42:07", now: end)
+            dashboard.select(metric)
+            let network = SummaryRowView(title: "Network", value: "↓ 2.4 MB/s  ↑ 310 KB/s",
+                detailTitle: "Since launch", detailValue: "↓ 4.2 GB  ↑ 612 MB")
+            network.onPress = {}
+            network.graphSelected = metric == .networkDownload
+            let views: [NSView] = [dashboard, network]
+            let height = views.reduce(CGFloat(0)) { $0 + $1.frame.height + 8 }
+            let stack = NSView(frame: NSRect(x: 0, y: 0, width: PanelMetrics.width, height: height))
+            var top: CGFloat = 0
+            for view in views {
+                view.frame.origin.y = height - top - view.frame.height
+                stack.addSubview(view); top += view.frame.height + 8
+            }
+            return stack
+        }
+    }
+    settings.graphMetric = .systemDraw
+    capture("menu-hover-cpu") {
+        let panel = DashboardView(snapshot: fullSnapshot, updated: "10:42:07", now: end)
+        panel.cpu.updateHover(true); return panel
+    }
     for level in [MemoryPressureLevel.normal, .warning, .critical] {
         for hasFan in [true, false] {
             var pressureSnapshot = fullSnapshot
@@ -671,22 +1210,24 @@ func interfaceTests() {
             let panel = DashboardView(snapshot: pressureSnapshot, updated: "10:42:07", now: end)
             panel.layoutSubtreeIfNeeded()
             let tiles = descendants(panel).compactMap { $0 as? TileView }
-            expect(tiles.count == (hasFan ? 5 : 4), "Dashboard has five tiles with a fan, four without")
+            expect(panel.frame.height <= 230, "The dashboard stays compact even on a Mac with a fan")
+            expect(tiles.count == (hasFan ? 4 : 3), "Dashboard has four tiles with a fan, three without")
             let rows = descendants(panel).compactMap { $0 as? NSStackView }.filter { $0.arrangedSubviews.first is TileView }
-            expect(rows.count == 2 && rows.map { $0.arrangedSubviews.count } == (hasFan ? [3, 2] : [2, 2]), "Sensor tiles form two balanced rows")
+            expect(rows.count == 1 && rows[0].arrangedSubviews.count == (hasFan ? 4 : 3), "Sensors fit one row with or without a fan")
             for row in rows {
                 let cells = row.arrangedSubviews
-                expect(cells.allSatisfy { $0.frame.width > 80 && $0.frame.height > 35 && row.bounds.contains($0.frame) }
-                       && zip(cells, cells.dropFirst()).allSatisfy { $0.frame.maxX + 7 <= $1.frame.minX }, "Tiles fit their row without overlap")
+                expect(cells.allSatisfy { $0.frame.width >= 72 && $0.frame.height >= 44 && row.bounds.contains($0.frame) }
+                       && zip(cells, cells.dropFirst()).allSatisfy { $0.frame.maxX + 2 <= $1.frame.minX }, "Tiles fit their row without overlap")
                 let widths = cells.map { $0.frame.width }
                 expect((widths.max()! - widths.min()!) <= 1, "Tile widths differ by at most one point for pixel rounding")
             }
-            expect(tiles.contains { $0.accessibilityLabel() == "CPU load 38 %" }
-                   && tiles.contains { $0.accessibilityLabel() == "CPU temp 58 °C" }, "CPU load and temperature are unambiguous")
+            expect(tiles.contains { ($0.accessibilityLabel() ?? "").contains("CPU load 38 %") && ($0.accessibilityLabel() ?? "").contains("CPU temperature 58 °C") }, "CPU load and temperature are unambiguous")
             expect(tiles.first { $0.status != nil }?.status == level
                    && panel.accessibilityLabel()!.contains(formatMemoryPressure(pressureSnapshot.memoryPressure)), "Pressure dot and accessible status follow the snapshot")
             for tile in tiles {
                 expect(tile.subviews.allSatisfy { tile.bounds.contains($0.frame) }, "Tile labels stay inside their backgrounds")
+                expect(tile.subviews.compactMap { $0 as? NSTextField }.allSatisfy { $0.intrinsicContentSize.width <= $0.frame.width + 1 },
+                       "Sensor names and figures fit without truncation")
             }
             capture("menu-dashboard-memory-\(level.rawValue)\(hasFan ? "" : "-fanless")") {
                 DashboardView(snapshot: pressureSnapshot, updated: "10:42:07", now: end)
@@ -701,6 +1242,60 @@ func interfaceTests() {
         DashboardView(snapshot: MenuSnapshot(reading: draining, gpuWatts: 12, cpuTemperature: 91, fanRPM: nil, network: nil,
             activeApps: nil, energy: EnergyAccumulator(wattHours: 0, activeSeconds: 0), uptime: 90_000), updated: "10:42:07", now: end)
     }
+    let busyFanless = MenuSnapshot(reading: draining, gpuWatts: 99.9, cpuTemperature: 105, fanRPM: nil, network: network,
+        activeApps: nil, energy: EnergyAccumulator(wattHours: 0, activeSeconds: 0), uptime: 90_000,
+        temperatureHistory: history, cpuUsage: 100, memoryPressure: MemoryPressureReading(percentage: 100, level: .critical))
+    let busyPanel = DashboardView(snapshot: busyFanless, updated: "10:42:07", now: end)
+    busyPanel.layoutSubtreeIfNeeded()
+    for field in [busyPanel.cpu.figure, busyPanel.temperature] {
+        expect(field.attributedStringValue.size().width <= field.frame.width && field.superview!.bounds.contains(field.frame),
+               "Fanless CPU keeps triple-digit load and temperature visible")
+    }
+    expect(busyPanel.powerDial.dial == PowerDial(watts: 61, temperature: 105) && busyPanel.powerDial.dial.fraction == 1,
+           "Hot readings saturate the arc without hiding the actual temperature")
+    let figureFont = { (field: NSTextField) in field.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont }
+    expect(figureFont(busyPanel.cpu.figure)?.pointSize == 17 && figureFont(busyPanel.memory.figure)?.pointSize == 17
+           && figureFont(busyPanel.gpu.figure)?.pointSize == 17, "CPU, Memory and GPU figures share one size")
+    expect(busyPanel.temperature.stringValue == "105 °C"
+           && busyPanel.temperature.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == PowerDial.hot,
+           "A hot CPU temperature matches the dial")
+    for metric in [GraphMetric.cpuUsage, .cpuTemperature, .gpuDraw] {
+        busyPanel.select(metric)
+        busyPanel.layoutSubtreeIfNeeded()
+        let figureColor = busyPanel.cpu.figure.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        expect(busyPanel.cpu.graphSelected == (metric == .cpuUsage)
+               && (figureColor == .controlAccentColor) == (metric == .cpuUsage)
+               && busyPanel.temperatureBlock.graphSelected == (metric == .cpuTemperature), "CPU usage and temperature have distinct selection targets")
+        expect(!busyPanel.accessibilityLabel()!.contains("\u{FFFC}") && busyPanel.accessibilityLabel()!.contains("On battery"),
+               "Dashboard speech has the power state without attachment characters")
+    }
+    for state in ["Plugged in, charging", "Plugged in, full", "Plugged in", "On battery"] {
+        let label = DashboardView.stateLabel(state)
+        expect(label.containsAttachments(in: NSRange(location: 0, length: label.length)) && label.string.hasSuffix(state),
+               "Power state symbol \(DashboardView.powerStateSymbol(state)!.name) resolves on this macOS")
+    }
+    for state in ["Plugged in, charging", "Plugged in, full", "Plugged in", "On battery", "Desktop"] {
+        let flow: Double = state == "On battery" ? -123 : state == "Plugged in, charging" ? 105 : 0
+        expect(ceil(DashboardView.stateLabel(state, batteryFlowWatts: flow).size().width) <= 134, "Power state \(state) fits beside its icon without truncating")
+    }
+    capture("menu-dashboard-desktop") {
+        DashboardView(snapshot: MenuSnapshot(reading: desktop, gpuWatts: 4, cpuTemperature: 88, fanRPM: 1200, network: nil,
+            activeApps: nil, energy: EnergyAccumulator(wattHours: 0, activeSeconds: 0), uptime: 90_000,
+            temperatureHistory: { var hot = TemperatureHistory(); for minute in 0..<30 {
+                hot.add(70 + Double(minute % 10) * 2, at: end.addingTimeInterval(Double(minute - 29) * 60)) }; return hot }(),
+            cpuUsage: 64, memoryPressure: MemoryPressureReading(percentage: 50, level: .normal)), updated: "10:42:07", now: end)
+    }
+    let runaway = AppRowView(), steady = AppRowView()
+    runaway.show(ActiveApp(name: "Xcode", cpu: 138, memoryMB: 2_150), description: "Xcode")
+    steady.show(ActiveApp(name: "Safari", cpu: 38, memoryMB: 540), description: "Safari")
+    expect(runaway.bar.warning && !steady.bar.warning, "Busiest apps flag multi-core runaways in orange")
+    for metric in [GraphMetric.cpuUsage, .cpuTemperature] {
+        capture("menu-dashboard-fanless-busy-\(metric.rawValue)") {
+            let panel = DashboardView(snapshot: busyFanless, updated: "10:42:07", now: end)
+            panel.select(metric); return panel
+        }
+    }
+    capture("menu-dashboard-fanless-busy") { DashboardView(snapshot: busyFanless, updated: "10:42:07", now: end) }
     let sections = menu.items.filter { ["Network", "Energy & Cost", "Busiest Apps"].contains($0.title) || $0.identifier?.rawValue.hasPrefix("active-app-") == true }
     capture("menu-sections") {
         let stack = NSView(frame: NSRect(x: 0, y: 0, width: PanelMetrics.width, height: 0))
@@ -740,10 +1335,32 @@ func interfaceTests() {
            "The section switches live in Settings and show their state")
 }
 
+func statusClickRoutingTests() {
+    let display = NSRect(x: -1280, y: 0, width: 1280, height: 900)
+    for x: CGFloat in [-1280, -640, -26] {
+        let anchor = NSRect(x: x, y: 868, width: 26, height: 32)
+        let size = NSSize(width: 320, height: 291)
+        let origin = ReadingsPanel.origin(size: size, anchor: anchor, screen: display)
+        let frame = NSRect(origin: origin, size: size)
+        expect(display.contains(frame) && frame.maxY == anchor.minY - 6 && frame.contains(NSPoint(x: anchor.midX, y: frame.midY)),
+               "Readings stay on the anchor's display, including near both corners")
+    }
+    func mouse(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: .zero, modifierFlags: modifiers,
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    expect(!AppDelegate.shouldOpenMenu(for: nil), "Accessibility press switches inline layouts")
+    expect(!AppDelegate.shouldOpenMenu(for: mouse(.leftMouseUp)), "Plain left-click switches inline layouts")
+    expect(AppDelegate.shouldOpenMenu(for: mouse(.rightMouseUp)), "Right-click opens the menu")
+    expect(AppDelegate.shouldOpenMenu(for: mouse(.leftMouseUp, modifiers: .control)), "Control-click opens the menu")
+}
+
+statusClickRoutingTests()
 networkTests()
 systemUsageTests()
 loaderTests()
 appTests()
+pollingTests()
 energyTests()
 flowTests()
 historyTests()
@@ -753,7 +1370,7 @@ graphTests()
 graphSettingTests()
 warningTests()
 shortFormatTests()
-if CommandLine.arguments.contains("--ui") { interfaceTests() }
+dashboardPolishTests()
 if CommandLine.arguments.contains("--live-network") {
     let counters = NetworkSpeedReader.interfaceByteCounters()
     expect(counters != nil && !counters!.isEmpty, "Live macOS 64-bit network query must return interfaces")
@@ -770,4 +1387,17 @@ if CommandLine.arguments.contains("--live-system") {
     print(String(format: "Live CPU usage: %.2f %%", cpu!))
     print("Live memory pressure: \(formatMemoryPressure(memory)), available \(Int(100 - memory!.percentage)) %")
 }
+if CommandLine.arguments.contains("--live-gpu") {
+    let reader = GPUReader()
+    expect(reader.read() == nil, "Live GPU starts without a delta")
+    Thread.sleep(forTimeInterval: 0.2)
+    expect(reader.read().map { (0...500).contains($0) } == true, "Live GPU returns a valid power delta")
+    reader.reset()
+    expect(reader.read() == nil, "GPU reset drops the previous sample")
+    Thread.sleep(forTimeInterval: 0.2)
+    expect(reader.read().map { (0...500).contains($0) } == true, "GPU power resumes from the new baseline")
+}
+// Opening the native menu polls the process-wide GPU sensor. Run the
+// cold-start GPU checks above before any menu can establish its baseline.
+if CommandLine.arguments.contains("--ui") { interfaceTests() }
 print("Passed \(checks) checks")

@@ -6,17 +6,23 @@ import Cocoa
 final class TemperatureHistoryView: NSView {
     static let chartHeight: CGFloat = 64
 
+    private var summary: NSTextField!
+    private var chart: TemperatureChartView!
+
+    private static let summaryLabelFont = NSFont.systemFont(ofSize: 11)
+    private static let summaryValueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+
     init(history: TemperatureHistory, now: Date) {
         super.init(frame: NSRect(x: 0, y: 0, width: PanelMetrics.contentWidth, height: 0))
 
-        let minutes = Int(history.window / 60)
-        let title = panelLabel("CPU temp · last \(minutes) min", size: 11, weight: .semibold,
+        let title = panelLabel("CPU temperature", size: 11, weight: .semibold,
                                color: .secondaryLabelColor)
-        let figures = [("min", history.minimum), ("avg", history.average), ("max", history.maximum)]
-        let summary = attributedLabel(Self.summaryText(figures))
-        let chart = TemperatureChartView(history: history, now: now)
+        let stats = history.stats
+        let figures = [("min", stats?.minimum), ("avg", stats?.average), ("max", stats?.maximum)]
+        summary = attributedLabel(Self.summaryText(figures))
+        chart = TemperatureChartView(history: history, now: now)
 
-        for view in [title, summary, chart] {
+        for view in [title, summary!, chart!] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -39,15 +45,23 @@ final class TemperatureHistoryView: NSView {
 
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel(Self.accessibilityText(history))
+        setAccessibilityLabel(Self.accessibilityText(history, stats: stats))
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    static func accessibilityText(_ history: TemperatureHistory) -> String {
-        let figures = [("now", history.latest), ("minimum", history.minimum),
-                       ("average", history.average), ("maximum", history.maximum)]
+    func update(history: TemperatureHistory, now: Date) {
+        let stats = history.stats
+        summary.attributedStringValue = Self.summaryText([("min", stats?.minimum), ("avg", stats?.average), ("max", stats?.maximum)])
+        chart.update(history: history, now: now)
+        setAccessibilityLabel(Self.accessibilityText(history, stats: stats))
+    }
+
+    static func accessibilityText(_ history: TemperatureHistory, stats: TemperatureHistory.Stats? = nil) -> String {
+        let resolved = stats ?? history.stats
+        let figures = [("now", resolved?.latest), ("minimum", resolved?.minimum),
+                       ("average", resolved?.average), ("maximum", resolved?.maximum)]
         return "CPU temperature, last \(Int(history.window / 60)) minutes: "
             + figures.map { "\($0.0) \(formatCPUTemperature($0.1))" }.joined(separator: ", ")
     }
@@ -56,10 +70,10 @@ final class TemperatureHistoryView: NSView {
         let text = NSMutableAttributedString()
         for (index, (name, value)) in figures.enumerated() {
             text.append(NSAttributedString(string: (index > 0 ? "  " : "") + name + " ", attributes: [
-                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor
+                .font: summaryLabelFont, .foregroundColor: NSColor.secondaryLabelColor
             ]))
-            text.append(NSAttributedString(string: value.map { String(format: "%.0f°", $0) } ?? "--", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            text.append(NSAttributedString(string: formatCPUTemperature(value, unavailable: "--", compact: true), attributes: [
+                .font: summaryValueFont,
                 .foregroundColor: NSColor.labelColor
             ]))
         }
@@ -71,8 +85,8 @@ final class TemperatureChartView: NSView {
     /// Readings further apart than this (sleep, sensor dropouts) break the line.
     static let gapThreshold: TimeInterval = 90
 
-    private let history: TemperatureHistory
-    private let now: Date
+    private var history: TemperatureHistory
+    private var now: Date
 
     init(history: TemperatureHistory, now: Date) {
         self.history = history
@@ -82,6 +96,10 @@ final class TemperatureChartView: NSView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func update(history: TemperatureHistory, now: Date) {
+        self.history = history; self.now = now; needsDisplay = true
+    }
 
     /// Rounded to 5° steps with at least 10° of range, so small wobbles do
     /// not look dramatic and the axis labels stay tidy.
@@ -97,19 +115,17 @@ final class TemperatureChartView: NSView {
         return (low, high)
     }
 
+    private static let axisFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+
     override func draw(_ dirtyRect: NSRect) {
-        let axisFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
         let axisAttributes: [NSAttributedString.Key: Any] = [
-            .font: axisFont, .foregroundColor: NSColor.secondaryLabelColor
+            .font: Self.axisFont, .foregroundColor: NSColor.secondaryLabelColor
         ]
-        let labelGutter: CGFloat = 28
+        let hasData = history.samples.count >= 2 && history.stats != nil
+        let labelGutter: CGFloat = hasData ? 28 : 0
         let timeRow: CGFloat = 14
         let plot = NSRect(x: labelGutter, y: timeRow,
                           width: bounds.width - labelGutter, height: bounds.height - timeRow - 4)
-
-        // Same quiet tint as the dashboard tiles; resolved per appearance at draw time.
-        PanelMetrics.tint.setFill()
-        NSBezierPath(roundedRect: plot, xRadius: 6, yRadius: 6).fill()
 
         ("\(Int(history.window / 60)) min ago" as NSString)
             .draw(at: NSPoint(x: plot.minX, y: 0), withAttributes: axisAttributes)
@@ -117,33 +133,36 @@ final class TemperatureChartView: NSView {
         nowLabel.draw(at: NSPoint(x: plot.maxX - nowLabel.size(withAttributes: axisAttributes).width, y: 0),
                       withAttributes: axisAttributes)
 
-        guard history.samples.count >= 2, let minimum = history.minimum, let maximum = history.maximum else {
+        guard hasData, let stats = history.stats else {
+            PanelMetrics.tint.setFill()
+            NSBezierPath(roundedRect: plot, xRadius: 6, yRadius: 6).fill()
             let message = "Collecting readings…" as NSString
             let size = message.size(withAttributes: axisAttributes)
             message.draw(at: NSPoint(x: plot.midX - size.width / 2, y: plot.midY - size.height / 2),
                          withAttributes: axisAttributes)
             return
         }
+        let minimum = stats.minimum
+        let maximum = stats.maximum
 
         let (low, high) = Self.scale(minimum: minimum, maximum: maximum)
         func y(_ celsius: Double) -> CGFloat {
             plot.minY + 4 + CGFloat((celsius - low) / (high - low)) * (plot.height - 8)
         }
+        // "Now" stops short of the right edge so its dot sits whole on the line.
+        let nowInset: CGFloat = 6
         func x(_ date: Date) -> CGFloat {
             let elapsed = history.window - now.timeIntervalSince(date)
-            return plot.minX + CGFloat(max(0, min(1, elapsed / history.window))) * plot.width
+            return plot.minX + CGFloat(max(0, min(1, elapsed / history.window))) * (plot.width - nowInset)
         }
 
-        // Horizontal guides with their temperatures in the gutter.
+        let color = Self.lineColor(for: history)
+        let rounded = NSBezierPath(roundedRect: plot, xRadius: 6, yRadius: 6)
+
+        // Temperatures for the guides sit in the gutter, outside the clip.
         let guides = [low, (low + high) / 2, high]
         for value in guides {
-            let guide = NSBezierPath()
-            guide.move(to: NSPoint(x: plot.minX, y: y(value)))
-            guide.line(to: NSPoint(x: plot.maxX, y: y(value)))
-            guide.lineWidth = 0.5
-            NSColor.separatorColor.setStroke()
-            guide.stroke()
-            let label = String(format: "%.0f°", value) as NSString
+            let label = formatCPUTemperature(value, compact: true) as NSString
             let size = label.size(withAttributes: axisAttributes)
             label.draw(at: NSPoint(x: labelGutter - size.width - 4, y: y(value) - size.height / 2),
                        withAttributes: axisAttributes)
@@ -160,7 +179,19 @@ final class TemperatureChartView: NSView {
             }
         }
 
-        let color = NSColor.systemOrange
+        // Guides, fill and line stay inside the rounded plot.
+        NSGraphicsContext.saveGraphicsState()
+        rounded.addClip()
+        for value in guides {
+            let guide = NSBezierPath()
+            guide.move(to: NSPoint(x: plot.minX, y: y(value)))
+            guide.line(to: NSPoint(x: plot.maxX, y: y(value)))
+            guide.lineWidth = 0.5
+            NSColor.separatorColor.setStroke()
+            guide.stroke()
+        }
+        // One fade for the whole plot, so every run shades the same way.
+        let fade = NSGradient(starting: color.withAlphaComponent(0), ending: color.withAlphaComponent(0.24))
         for run in runs {
             let points = run.map { NSPoint(x: x($0.date), y: y($0.celsius)) }
             guard let first = points.first, let last = points.last else { continue }
@@ -177,13 +208,35 @@ final class TemperatureChartView: NSView {
             area.line(to: NSPoint(x: last.x, y: plot.minY))
             area.line(to: NSPoint(x: first.x, y: plot.minY))
             area.close()
-            color.withAlphaComponent(0.15).setFill()
-            area.fill()
+            NSGraphicsContext.saveGraphicsState()
+            area.addClip()
+            fade?.draw(in: plot, angle: 90)
+            NSGraphicsContext.restoreGraphicsState()
 
             line.lineWidth = 1.5
             line.lineJoinStyle = .round
             color.setStroke()
             line.stroke()
         }
+        NSGraphicsContext.restoreGraphicsState()
+
+        // "Now": a dot with a faint halo on the newest reading.
+        if let newest = history.samples.last {
+            let halo: CGFloat = 4.5
+            let center = NSPoint(x: x(newest.date), y: y(newest.celsius))
+            color.withAlphaComponent(0.22).setFill()
+            NSBezierPath(ovalIn: NSRect(x: center.x - halo, y: center.y - halo, width: halo * 2, height: halo * 2)).fill()
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: center.x - 2.25, y: center.y - 2.25, width: 4.5, height: 4.5)).fill()
+        }
+    }
+
+    /// The dial reflects the current sample. The chart reflects the whole window.
+    static func isHot(_ history: TemperatureHistory) -> Bool {
+        StatusWarning.cpuIsHot(history.maximum) || StatusWarning.cpuIsHot(history.latest)
+    }
+
+    static func lineColor(for history: TemperatureHistory) -> NSColor {
+        isHot(history) ? PowerDial.hot : PowerDial.cool
     }
 }

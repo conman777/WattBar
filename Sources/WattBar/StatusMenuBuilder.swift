@@ -2,7 +2,7 @@ import Cocoa
 import ServiceManagement
 
 @objc protocol WattBarActions: AnyObject {
-    func toggleCompactMenuBar()
+    func setMenuBarLayout(_ sender: NSMenuItem)
     func toggleNetworkSpeeds()
     func toggleActiveApps()
     func refresh()
@@ -38,9 +38,10 @@ final class StatusMenuBuilder {
     let settings: AppSettings
     let snapshot: MenuSnapshot
     weak var actions: (any WattBarActions)?
-    private let formatter: DateFormatter = {
+    static let updatedAtFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
+        formatter.timeZone = .autoupdatingCurrent
         return formatter
     }()
 
@@ -50,21 +51,33 @@ final class StatusMenuBuilder {
         self.actions = actions
     }
 
-    func populate(_ menu: NSMenu) {
+    func quickReadings() -> LiveMenuPanel {
+        let updated = snapshot.reading.map { Self.updatedAtFormatter.string(from: $0.updatedAt) }
+        let dashboard = DashboardView(snapshot: snapshot, updated: updated, now: Date())
+        return LiveMenuPanel(menu: nil, dashboard: dashboard, network: networkRow(), energy: nil,
+                             settings: settings, actions: actions, snapshot: snapshot)
+    }
+
+    @discardableResult
+    func populate(_ menu: NSMenu) -> LiveMenuPanel {
         menu.removeAllItems()
 
         // Informational rows are view-backed items of one width; their titles
         // keep each section identifiable to tests and assistive technology.
-        let updated = snapshot.reading.map { formatter.string(from: $0.updatedAt) }
-        addPanel(DashboardView(snapshot: snapshot, updated: updated, now: Date()),
+        let updated = snapshot.reading.map { Self.updatedAtFormatter.string(from: $0.updatedAt) }
+        let dashboard = DashboardView(snapshot: snapshot, updated: updated, now: Date())
+        addPanel(dashboard,
                  title: updated.map { "Readings · \($0)" } ?? "Readings", to: menu)
 
         menu.addItem(.separator())
-        addPanel(networkRow(), title: "Network", to: menu)
+        let network = networkRow()
+        addPanel(network, title: "Network", to: menu)
+        var energy: SummaryRowView?
 
         if settings.trackEnergyUsage {
             menu.addItem(.separator())
-            addPanel(energyRow(), title: "Energy & Cost", to: menu)
+            energy = energyRow()
+            addPanel(energy!, title: "Energy & Cost", to: menu)
         }
 
         if settings.showActiveApps {
@@ -85,16 +98,7 @@ final class StatusMenuBuilder {
         menu.addItem(.separator())
 
         let detailsMenu = NSMenu(title: "Reading Details")
-        var details: [(String, String)] = []
-        if let reading = snapshot.reading {
-            details += [("Whole-device source", reading.source), ("Details", reading.details),
-                        ("Power state", reading.powerState)]
-        }
-        details.append(("CPU usage", formatPercentage(snapshot.cpuUsage)))
-        details.append(("Memory pressure", formatMemoryPressure(snapshot.memoryPressure)))
-        details.append(("Computer uptime", formatSystemUptime(snapshot.uptime)))
-        if let updated { details.append(("Updated", updated)) }
-        Self.addRows(details, to: detailsMenu)
+        Self.populateDetailsMenu(detailsMenu, snapshot: snapshot, updated: updated)
         addSubmenu("Reading Details", detailsMenu, to: menu)
         addSubmenu("Menu Bar Display", menuBarDisplayMenu(), to: menu)
         addSubmenu("Settings", settingsMenu(), to: menu)
@@ -104,11 +108,33 @@ final class StatusMenuBuilder {
         let quitItem = NSMenuItem(title: "Quit WattBar", action: #selector(WattBarActions.quit), keyEquivalent: "q")
         quitItem.target = actions
         menu.addItem(quitItem)
+        return LiveMenuPanel(menu: menu, detailsMenu: detailsMenu, dashboard: dashboard, network: network,
+                             energy: energy, settings: settings, actions: actions, snapshot: snapshot)
+    }
+
+    static func populateDetailsMenu(_ detailsMenu: NSMenu, snapshot: MenuSnapshot, updated: String?) {
+        detailsMenu.removeAllItems()
+        var details: [(String, String)] = []
+        if let reading = snapshot.reading {
+            details += [("Whole-device source", reading.source), ("Details", reading.details),
+                        ("Power state", reading.powerState)]
+            if let adapter = reading.adapterInputWatts {
+                details.append(("Adapter input", formatWatts(adapter)))
+            }
+            if reading.batteryFlowWatts != nil {
+                details.append(("Battery flow", formatBatteryFlow(reading.batteryFlowWatts)))
+            }
+        }
+        details.append(("CPU usage", formatPercentage(snapshot.cpuUsage)))
+        details.append(("Memory pressure", formatMemoryPressure(snapshot.memoryPressure)))
+        details.append(("Computer uptime", formatSystemUptime(snapshot.uptime)))
+        if let updated { details.append(("Updated", updated)) }
+        addRows(details, to: detailsMenu)
     }
 
     private func addPanel(_ view: NSView, title: String, to menu: NSMenu) {
         let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.isEnabled = false
+        item.isEnabled = true
         item.view = view
         menu.addItem(item)
     }
@@ -219,8 +245,18 @@ final class StatusMenuBuilder {
 
     private func menuBarDisplayMenu() -> NSMenu {
         let menu = NSMenu(title: "Menu Bar Display")
-        addToggle("Show Icon Only", #selector(WattBarActions.toggleCompactMenuBar),
-                  isOn: settings.compactMenuBar, to: menu)
+        addSectionHeader("Layout", to: menu)
+        let selected: CompactStyle? = settings.compactMenuBar ? settings.compactStyle : nil
+        func addLayout(_ style: CompactStyle?) {
+            let title = style.map { "\($0.title) · \(Int($0.width)) pt" } ?? "Full"
+            let item = NSMenuItem(title: title, action: #selector(WattBarActions.setMenuBarLayout(_:)), keyEquivalent: "")
+            item.target = actions
+            item.representedObject = style?.rawValue
+            item.state = style == selected ? .on : .off
+            menu.addItem(item)
+        }
+        addLayout(nil)
+        for style in CompactStyle.allCases { addLayout(style) }
         menu.addItem(.separator())
         addSectionHeader("Full display shows", to: menu)
         addToggle("WattBar Label", #selector(WattBarActions.toggleMenuBarLabel),
@@ -306,4 +342,123 @@ final class StatusMenuBuilder {
         return menu
     }
 
+}
+
+/// Owns only the views created on open; refreshes never mutate menu structure.
+final class LiveMenuPanel {
+    private weak var menu: NSMenu?
+    private weak var detailsMenu: NSMenu?
+    let dashboard: DashboardView
+    let network: SummaryRowView
+    private let energy: SummaryRowView?
+    private let settings: AppSettings
+    private weak var actions: (any WattBarActions)?
+    private var hasBattery: Bool
+    private var hoverObserver: CFRunLoopObserver?
+    private var lastMouseLocation: NSPoint?
+
+    init(
+        menu: NSMenu?, detailsMenu: NSMenu? = nil, dashboard: DashboardView, network: SummaryRowView,
+        energy: SummaryRowView?, settings: AppSettings, actions: (any WattBarActions)?, snapshot: MenuSnapshot
+    ) {
+        self.menu = menu; self.detailsMenu = detailsMenu; self.dashboard = dashboard
+        self.network = network; self.energy = energy
+        self.settings = settings; self.actions = actions; hasBattery = hasSystemBattery(snapshot.reading)
+        dashboard.onSelectMetric = { [weak self] in self?.choose($0) }
+        network.onPress = { [weak self] in self?.choose(.networkDownload) }
+        network.actionLabel = "Graph Network download in the menu bar"
+        syncSelection()
+    }
+
+    deinit {
+        if let hoverObserver { CFRunLoopObserverInvalidate(hoverObserver) }
+    }
+
+    func startTracking() {
+        guard hoverObserver == nil else { return }
+        lastMouseLocation = nil
+        // AppKit can consume movement inside its menu tracking loop. Check the
+        // pointer when that loop has handled events, without waking it on a timer.
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 0
+        ) { [weak self] _, _ in
+            self?.syncHover()
+        }
+        hoverObserver = observer
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    private func syncHover() {
+        guard dashboard.window?.isVisible == true else { return }
+        let location = NSEvent.mouseLocation
+        guard location != lastMouseLocation else { return }
+        lastMouseLocation = location
+        for view in [
+            dashboard.heroBlock, dashboard.temperatureBlock, dashboard.flowBlock, dashboard.cpu,
+            dashboard.memory, dashboard.gpu, network,
+        ] {
+            guard let window = view.window else { view.updateHover(false); continue }
+            let point = view.convert(window.convertPoint(fromScreen: location), from: nil)
+            view.updateHover(view.onPress != nil && window.isVisible && view.bounds.contains(point))
+        }
+    }
+
+    private func choose(_ metric: GraphMetric) {
+        guard metric != .batteryFlow || hasBattery else { return }
+        settings.graphMetric = metric
+        let sender = NSMenuItem(); sender.representedObject = metric.rawValue
+        actions?.setGraphMetric(sender)
+        syncSelection()
+    }
+
+    func syncSelection() {
+        let metric = settings.graphMetric.resolved(hasBattery: hasBattery)
+        dashboard.select(metric); network.graphSelected = metric == .networkDownload
+        func sync(_ menu: NSMenu) {
+            for item in menu.items {
+                if item.action == #selector(WattBarActions.setGraphMetric(_:)),
+                    let raw = item.representedObject as? String
+                {
+                    item.state = raw == metric.rawValue ? .on : .off
+                }
+                if let submenu = item.submenu { sync(submenu) }
+            }
+        }
+        if let menu { sync(menu) }
+    }
+
+    func update(_ snapshot: MenuSnapshot, now: Date = Date()) {
+        let hasBattery = hasSystemBattery(snapshot.reading)
+        if self.hasBattery != hasBattery { lastMouseLocation = nil }
+        self.hasBattery = hasBattery
+        let updated = snapshot.reading.map { StatusMenuBuilder.updatedAtFormatter.string(from: $0.updatedAt) }
+        dashboard.update(snapshot: snapshot, updated: updated, now: now)
+        if let speed = snapshot.network {
+            network.update(
+                title: "Network",
+                value:
+                    "↓ \(formatNetworkSpeed(speed.downloadBytesPerSecond))  ↑ \(formatNetworkSpeed(speed.uploadBytesPerSecond))",
+                detailTitle: "Since launch",
+                detailValue:
+                    "↓ \(formatByteCount(speed.totalDownloadedBytes))  ↑ \(formatByteCount(speed.totalUploadedBytes))")
+        } else {
+            network.update(title: "Network", value: "Measuring…", detailTitle: "Since launch", detailValue: "--")
+        }
+        let kWh = snapshot.energy.wattHours / 1_000
+        energy?.update(
+            title: "Energy",
+            value: [
+                formatShortEnergy(snapshot.energy.wattHours), formatRand(kWh * settings.southAfricaTariff),
+                formatPounds(kWh * settings.unitedKingdomTariff),
+            ].joined(separator: " · "), detailTitle: "Tracked for",
+            detailValue: formatTrackingDuration(snapshot.energy.activeSeconds))
+        if let menu {
+            StatusMenuBuilder.updateActiveApps(in: menu, apps: snapshot.activeApps)
+            menu.items.first?.title = updated.map { "Readings · \($0)" } ?? "Readings"
+        }
+        if let detailsMenu {
+            StatusMenuBuilder.populateDetailsMenu(detailsMenu, snapshot: snapshot, updated: updated)
+        }
+        syncSelection()
+    }
 }

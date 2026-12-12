@@ -22,8 +22,8 @@ enum PowerFlow: Equatable {
 
     var compactValue: String {
         switch self {
-        case .adapter(let watts): return String(format: "%.0fW", watts)
-        case .discharge(let watts): return String(format: "−%.0fW", watts)
+        case .adapter(let watts): return formatWholeWatts(watts, compact: true)
+        case .discharge(let watts): return "−" + formatWholeWatts(watts, compact: true)
         case .idle: return "Idle"
         }
     }
@@ -50,18 +50,17 @@ extension PowerFlow {
     /// does: "Adapter 61 W → Mac 42 W · Battery +19 W". A battery flow that
     /// rounds to zero is left out; desktops show only the Mac.
     static func summary(adapterInputWatts: Double?, batteryFlowWatts: Double?, systemWatts: Double?) -> [Part] {
-        func watts(_ value: Double) -> String { String(format: "%.0f W", value) }
-        let mac = Part(label: "Mac", value: systemWatts.map(watts) ?? "--", tone: .neutral)
+        let mac = Part(label: "Mac", value: systemWatts.map { formatWholeWatts($0) } ?? "--", tone: .neutral)
         switch PowerFlow(adapterInputWatts: adapterInputWatts, batteryFlowWatts: batteryFlowWatts) {
         case .adapter(let input):
-            var parts = [Part(label: "Adapter", value: watts(input), tone: .neutral), mac]
+            var parts = [Part(label: "Adapter", value: formatWholeWatts(input), tone: .neutral), mac]
             if let battery = batteryFlowWatts, abs(battery) >= 0.5 {
-                parts.append(Part(label: "Battery", value: (battery > 0 ? "+" : "−") + watts(abs(battery)),
+                parts.append(Part(label: "Battery", value: (battery > 0 ? "+" : "−") + formatWholeWatts(abs(battery)),
                                   tone: battery > 0 ? .charging : .draining))
             }
             return parts
         case .discharge(let drain):
-            return [Part(label: "Battery", value: watts(drain), tone: .draining), mac]
+            return [Part(label: "Battery", value: formatWholeWatts(drain), tone: .draining), mac]
         case .idle:
             return [mac]
         }

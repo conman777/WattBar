@@ -12,6 +12,8 @@ struct CPUTicks {
 struct CPUUsageAccumulator {
     private var previous: CPUTicks?
 
+    mutating func resetBaseline() { previous = nil }
+
     mutating func sample(_ ticks: CPUTicks?) -> Double? {
         defer { previous = ticks }
         guard let ticks, let previous,
@@ -26,17 +28,22 @@ struct CPUUsageAccumulator {
 
 final class CPUUsageReader {
     private var accumulator = CPUUsageAccumulator()
+    private let hostPort = mach_host_self()
 
-    func read() -> Double? { accumulator.sample(Self.ticks()) }
+    deinit {
+        mach_port_deallocate(mach_task_self_, hostPort)
+    }
 
-    private static func ticks() -> CPUTicks? {
+    func reset() { accumulator.resetBaseline() }
+
+    func read() -> Double? { accumulator.sample(ticks()) }
+
+    private func ticks() -> CPUTicks? {
         var info = host_cpu_load_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
-        let host = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, host) }
         let result = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics(host, HOST_CPU_LOAD_INFO, $0, &count)
+                host_statistics(hostPort, HOST_CPU_LOAD_INFO, $0, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
@@ -75,15 +82,39 @@ struct MemoryPressureReading {
 }
 
 final class MemoryPressureReader {
-    func read() -> MemoryPressureReading? {
-        MemoryPressureReading.from(availablePercentage: Self.integer("kern.memorystatus_level"),
-                                   systemLevel: Self.integer("kern.memorystatus_vm_pressure_level"))
+    private var availableMIB: [Int32]
+    private var levelMIB: [Int32]
+
+    init() {
+        availableMIB = Self.resolveMIB("kern.memorystatus_level")
+        levelMIB = Self.resolveMIB("kern.memorystatus_vm_pressure_level")
     }
 
-    private static func integer(_ name: String) -> Int? {
+    func read() -> MemoryPressureReading? {
+        MemoryPressureReading.from(
+            availablePercentage: readInteger(mib: &availableMIB, fallbackName: "kern.memorystatus_level"),
+            systemLevel: readInteger(mib: &levelMIB, fallbackName: "kern.memorystatus_vm_pressure_level")
+        )
+    }
+
+    private static func resolveMIB(_ name: String) -> [Int32] {
+        var mib = [Int32](repeating: 0, count: 8)
+        var length = mib.count
+        guard sysctlnametomib(name, &mib, &length) == 0, length > 0 else { return [] }
+        return Array(mib.prefix(length))
+    }
+
+    private func readInteger(mib: inout [Int32], fallbackName: String) -> Int? {
         var value: Int32 = 0
         var size = MemoryLayout<Int32>.size
-        guard sysctlbyname(name, &value, &size, nil, 0) == 0,
+        if !mib.isEmpty {
+            let status = mib.withUnsafeMutableBufferPointer { buffer in
+                sysctl(buffer.baseAddress, u_int(buffer.count), &value, &size, nil, 0)
+            }
+            guard status == 0, size == MemoryLayout<Int32>.size else { return nil }
+            return Int(value)
+        }
+        guard sysctlbyname(fallbackName, &value, &size, nil, 0) == 0,
               size == MemoryLayout<Int32>.size else { return nil }
         return Int(value)
     }
